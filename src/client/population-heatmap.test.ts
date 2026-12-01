@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import L from 'leaflet';
 import { createPopulationMapLayer, drawPopulationSnippet } from './population-heatmap';
-import { createTemperatureMapLayer, drawTemperatureSnippet } from './temperature-heatmap';
+import { averageTemperaturePixels, createTemperatureMapLayer, drawTemperatureSnippet } from './temperature-heatmap';
 import { snippetHeight, snippetWidth } from './snippet-renderer';
 
 describe('population heatmap projection', () => {
@@ -77,5 +77,14 @@ describe('population heatmap projection', () => {
     drawImage.mockClear();
     drawPopulationSnippet(image, canvas, L.latLng(25, 179));
     expect(drawImage.mock.calls).toEqual(temperatureCalls);
+  });
+
+  it('averages temperature palette values and ignores transparent ocean pixels', () => {
+    const pixels = new Uint8ClampedArray([
+      237, 159, 241, 205, 200, 39, 27, 205, 0, 0, 0, 0,
+    ]);
+    expect(averageTemperaturePixels(pixels, 3, 1, L.latLng(0, 0))).toBeCloseTo(-4);
+    expect(averageTemperaturePixels(new Uint8ClampedArray(4), 1, 1, L.latLng(0, 0))).toBeUndefined();
+    expect(() => averageTemperaturePixels(pixels, 1, 1, L.latLng(0, 0))).toThrow('Invalid temperature raster dimensions');
   });
 });

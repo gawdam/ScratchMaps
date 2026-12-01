@@ -1,12 +1,13 @@
 import L from 'leaflet';
-import { Check, Circle, Eye, Flag, Info, Lightbulb, MapPin, Mountain, Palette, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
+import { Check, Circle, Droplet, Eye, Fish, Flag, Info, MapPin, Mountain, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
 import type { Feature, FeatureCollection, LineString } from 'geojson';
 import { createLocationPicker } from './challenge-location';
+import { filterCosts } from './map-filters';
 import { remainingCoverFraction, scoreGuess, scratchMultiplier } from './challenge-score';
 import { matitaSvg } from './icon-svg';
 import { foilBase, foilStripe, mapInk, markerColor, type MapColors } from './map-style';
 import { createScratchSound } from './scratch-sound';
-import { createLandSurveyor, createSnippetRenderer, getSnippetBounds, getSnippetCapitalPositions, snippetHeight, snippetWidth, type LandmarkAssets, type SnippetClues } from './snippet-renderer';
+import { createLandSurveyor, createSnippetRenderer, getSnippetBounds, getSnippetCapitalPositions, snippetHeight, snippetWidth, type GuessSurveyResult, type LandmarkAssets, type SnippetClues } from './snippet-renderer';
 import type { PopulationBracket } from './population-count';
 import { worldCountries } from './world-countries';
 
@@ -15,18 +16,26 @@ type ChallengeLayers = {
   rivers: L.Layer;
   landmarkMarkers: L.Layer;
   capitalMarkers: L.Layer;
+  population: L.Layer;
+  temperature: L.Layer;
 };
-type HintKind = 'colors' | 'temperature';
+type HintKind = 'colors' | 'population' | 'temperature';
 type OverlayHintKind = Exclude<HintKind, 'colors'>;
-type OverlayState = { canvas: HTMLCanvasElement; pending: boolean; visible: boolean };
+type OverlayState = { canvas: HTMLCanvasElement; pending: boolean };
 type OverlayRenderer = {
   load: () => Promise<HTMLImageElement>;
   draw: (image: HTMLImageElement, canvas: HTMLCanvasElement, center: L.LatLng) => void;
 };
-const hintKinds: HintKind[] = ['temperature', 'colors'];
-const overlayKinds: OverlayHintKind[] = ['temperature'];
-const hintCosts: Record<HintKind, number> = { colors: 500, temperature: 500 };
+const hintKinds: HintKind[] = ['population', 'temperature', 'colors'];
+const overlayKinds: OverlayHintKind[] = ['population', 'temperature'];
+const hintCosts: Record<HintKind, number> = filterCosts;
+const populationLabels: Record<PopulationBracket, string> = { HIGH: 'HI', MEDIUM: 'MED', LOW: 'LO', 'ALMOST NONE': '-' };
+const formatTemperature = (value: number | undefined): string => value === undefined ? 'N/A' : `${Math.round(value)}°C`;
 const overlayLoaders: Record<OverlayHintKind, () => Promise<OverlayRenderer>> = {
+  population: async () => {
+    const renderer = await import('./population-heatmap');
+    return { load: renderer.loadPopulationImage, draw: renderer.drawPopulationSnippet };
+  },
   temperature: async () => {
     const renderer = await import('./temperature-heatmap');
     return { load: renderer.loadTemperatureImage, draw: renderer.drawTemperatureSnippet };
@@ -64,7 +73,7 @@ export const addLocationChallenge = (
 ) => {
   const pickLocation = createLocationPicker(worldCountries);
   const renderSnippets = createSnippetRenderer(countryColors, coastline, assets, map.getMinZoom(), mapColors);
-  const surveyLocation = createLandSurveyor();
+  const surveyLocation = createLandSurveyor(map.getMinZoom());
   const enabled = L.layerGroup();
   const control = new L.Control({ position: 'bottomright' });
   let target: L.LatLng | undefined;
@@ -76,10 +85,10 @@ export const addLocationChallenge = (
   let background = '';
   let colorImage = '';
   let foregrounds: string[] = [];
-  let colorsVisible = false;
   let snippetClues: SnippetClues | undefined;
   let snippetPopulation: PopulationBracket | undefined;
-  let guessSurvey: { oceanPercent: number; countries: number; population?: PopulationBracket; element: HTMLElement } | undefined;
+  let snippetTemperature: number | undefined;
+  let guessSurvey: (GuessSurveyResult & { population?: PopulationBracket; temperature?: number | null; element: HTMLElement }) | undefined;
   let guessGeneration = 0;
   const activeHints = new Set<HintKind>();
   const answerLayers = L.layerGroup().addTo(map);
@@ -89,7 +98,7 @@ export const addLocationChallenge = (
   container.innerHTML = `
     <div class="challenge-preview">
       <button class="challenge-preview-button" type="button" aria-label="Map snippet. Drag to scratch the cover, or click to enlarge.">
-        <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" /><canvas class="challenge-temperature-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><img class="challenge-preview-colors" alt="" hidden /><img class="challenge-preview-foreground" alt="" /><span class="challenge-capitals" aria-hidden="true"></span><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, markerColor, 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
+        <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" /><canvas class="challenge-population-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><canvas class="challenge-temperature-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><img class="challenge-preview-colors" alt="" hidden /><img class="challenge-preview-foreground" alt="" /><span class="challenge-capitals" aria-hidden="true"></span><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, markerColor, 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
       </button>
     </div>
     <dialog class="challenge-dialog" aria-label="Map snippet">
@@ -104,21 +113,36 @@ export const addLocationChallenge = (
         <div class="challenge-scratch-controls">
       <div class="challenge-dialog-clues" role="group" aria-label="Land survey area" hidden>
         <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(MapPin, 'currentColor')}</span>
-        <span class="challenge-clue challenge-ocean-clue" role="img"><span aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span><span class="challenge-ocean"></span></span>
-        <span class="challenge-clue challenge-countries-clue" role="img"><span aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span><span class="challenge-countries"></span></span>
-        <span class="challenge-clue challenge-population-clue" role="img" aria-label="Population density: loading"><span aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span><span class="challenge-population">…</span></span>
+        <div class="challenge-survey-body">
+        <div class="challenge-survey-rows">
+        <div class="challenge-survey-values">
+        <span class="challenge-clue challenge-ocean-clue" role="img" title="Ocean cover: share of the snippet that is water"><span aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span><span class="challenge-ocean"></span></span>
+        <span class="challenge-clue challenge-countries-clue" role="img" title="Number of countries in the snippet"><span aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span><span class="challenge-countries"></span></span>
+        <span class="challenge-clue challenge-population-clue" role="img" title="Population density: HI = high, MED = medium, LO = low, - = almost none" aria-label="Population density: loading"><span aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span><span class="challenge-population">…</span></span>
+        <span class="challenge-clue challenge-temperature-clue" role="img" title="Average land temperature in °C" aria-label="Average temperature: loading"><span aria-hidden="true">${matitaSvg(Thermometer, 'currentColor')}</span><span class="challenge-average-temperature">…</span></span>
+        </div>
+        <div class="challenge-survey-features">
+          <span class="challenge-clue challenge-lakes-clue" aria-label="Lakes" title="Number of lakes"><span aria-hidden="true">${matitaSvg(Fish, 'currentColor')}</span><span class="challenge-lakes"></span></span>
+          <span class="challenge-clue challenge-rivers-clue" aria-label="Rivers" title="Number of rivers"><span aria-hidden="true">${matitaSvg(Droplet, 'currentColor')}</span><span class="challenge-rivers"></span></span>
+          <span class="challenge-clue challenge-mountains-clue" aria-label="Mountains" title="Number of mountains"><span aria-hidden="true">${matitaSvg(Mountain, 'currentColor')}</span><span class="challenge-mountains"></span></span>
+          <span class="challenge-clue challenge-forests-clue" aria-label="Forests" title="Number of forests"><span aria-hidden="true">${matitaSvg(Tree, 'currentColor')}</span><span class="challenge-forests"></span></span>
+        </div>
+        </div>
         <details class="challenge-survey-info" name="challenge-information">
           <summary aria-label="Land survey information">${matitaSvg(Info, 'currentColor')}</summary>
           <div class="challenge-survey-explanation">
             <p>The snippet shown below has the following description:</p>
             <p><span class="challenge-survey-water-icon" aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span> Ocean cover: <span class="challenge-survey-ocean"></span></p>
-            <p><span class="challenge-survey-flag-icon" aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span> Number of countries: <span class="challenge-survey-countries"></span></p>
+            <p><span class="challenge-survey-flag-icon" aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span> # countries: <span class="challenge-survey-countries"></span></p>
             <p><span class="challenge-survey-population-icon" aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span> Population density (2020): <span class="challenge-survey-population">Loading</span></p>
-            <p>People per km²: almost none &lt;1, low 1–9, medium 10–99, high 100+.</p>
-            <p><span aria-hidden="true">${matitaSvg(Mountain, 'currentColor')}</span> Number of mountains: <span class="challenge-mountains"></span></p>
-            <p><span aria-hidden="true">${matitaSvg(Tree, 'currentColor')}</span> Number of forests: <span class="challenge-forests"></span></p>
+            <p><span class="challenge-survey-temperature-icon" aria-hidden="true">${matitaSvg(Thermometer, 'currentColor')}</span> Mean land temperature (1981–2010): <span class="challenge-survey-temperature">Loading</span></p>
+            <p><span class="challenge-survey-lakes-icon" aria-hidden="true">${matitaSvg(Fish, 'currentColor')}</span> # lakes: <span class="challenge-survey-lakes"></span></p>
+            <p><span class="challenge-survey-rivers-icon" aria-hidden="true">${matitaSvg(Droplet, 'currentColor')}</span> # rivers: <span class="challenge-survey-rivers"></span></p>
+            <p><span class="challenge-survey-mountains-icon" aria-hidden="true">${matitaSvg(Mountain, 'currentColor')}</span> # mountains: <span class="challenge-survey-mountains"></span></p>
+            <p><span class="challenge-survey-forests-icon" aria-hidden="true">${matitaSvg(Tree, 'currentColor')}</span> # forests: <span class="challenge-survey-forests"></span></p>
           </div>
         </details>
+        </div>
       </div>
           <div class="challenge-large-frame"></div>
           <fieldset class="challenge-eraser" aria-label="Eraser size">
@@ -128,22 +152,11 @@ export const addLocationChallenge = (
             <label><input type="radio" name="eraser-size" value="96" aria-label="Extra large" /><span class="challenge-eraser-circle"><span class="challenge-eraser-dot challenge-eraser-extra-large"></span></span></label>
           </fieldset>
         </div>
-        <aside class="challenge-hints" aria-label="Hints">
-          <span class="challenge-hints-bulb" aria-hidden="true">${matitaSvg(Lightbulb, 'currentColor')}</span>
-          <details class="challenge-hint" data-hint="temperature" name="challenge-information">
-            <summary aria-label="Temperature hint"><span aria-hidden="true">${matitaSvg(Thermometer, 'currentColor')}</span></summary>
-            <div class="challenge-hint-description">Show estimated annual average land temperature for 1981–2010 in revealed areas of the snippet. Blue and purple are cold; yellow and red are warm. Cost: 500 base points once per round. Drag the icon onto the snippet or use the button, then press the icon to show or hide it.<button type="button">Use hint</button></div>
-          </details>
-          <details class="challenge-hint" data-hint="colors" name="challenge-information">
-            <summary aria-label="Country colors hint"><span aria-hidden="true">${matitaSvg(Palette, 'currentColor')}</span></summary>
-            <div class="challenge-hint-description">Show country colors in revealed areas of the snippet. Cost: 500 base points once per round. Drag the icon onto the snippet or use the button, then press the icon to show or hide it.<button type="button">Use hint</button></div>
-          </details>
-        </aside>
       </div>
       <output class="challenge-hint-status" role="status" aria-live="polite"></output>
       <div class="challenge-actions">
-        <button class="challenge-reveal-dialog" type="button" aria-label="Reveal map" title="Reveal map">${matitaSvg(Eye, 'currentColor')}</button>
-        <button class="challenge-new" type="button" aria-label="New snippet" title="New snippet">${matitaSvg(RefreshCw, 'currentColor')}</button>
+        <button class="challenge-reveal-dialog" type="button" aria-label="Reveal map" title="Reveal the whole map">${matitaSvg(Eye, 'currentColor')}<span>Reveal</span></button>
+        <button class="challenge-new" type="button" aria-label="New snippet" title="Start a new snippet">${matitaSvg(RefreshCw, 'currentColor')}<span>New Snippet</span></button>
       </div>
       </div>
     </dialog>
@@ -172,11 +185,23 @@ export const addLocationChallenge = (
   const surveyOcean = getElement('.challenge-survey-ocean', HTMLSpanElement);
   const surveyCountries = getElement('.challenge-survey-countries', HTMLSpanElement);
   const surveyPopulation = getElement('.challenge-survey-population', HTMLSpanElement);
+  const temperatureClueLabel = getElement('.challenge-temperature-clue', HTMLSpanElement);
+  const temperatureClue = getElement('.challenge-average-temperature', HTMLSpanElement);
+  const surveyTemperature = getElement('.challenge-survey-temperature', HTMLSpanElement);
+  const lakesClue = getElement('.challenge-lakes', HTMLSpanElement);
+  const riversClue = getElement('.challenge-rivers', HTMLSpanElement);
   const mountainsClue = getElement('.challenge-mountains', HTMLSpanElement);
   const forestsClue = getElement('.challenge-forests', HTMLSpanElement);
+  const surveyFeatureValues = [
+    { clue: lakesClue, survey: getElement('.challenge-survey-lakes', HTMLSpanElement) },
+    { clue: riversClue, survey: getElement('.challenge-survey-rivers', HTMLSpanElement) },
+    { clue: mountainsClue, survey: getElement('.challenge-survey-mountains', HTMLSpanElement) },
+    { clue: forestsClue, survey: getElement('.challenge-survey-forests', HTMLSpanElement) },
+  ];
   const scratchCover = getElement('.challenge-scratch-cover', HTMLCanvasElement);
   const overlays: Record<OverlayHintKind, OverlayState> = {
-    temperature: { canvas: getElement('.challenge-temperature-overlay', HTMLCanvasElement), pending: false, visible: false },
+    population: { canvas: getElement('.challenge-population-overlay', HTMLCanvasElement), pending: false },
+    temperature: { canvas: getElement('.challenge-temperature-overlay', HTMLCanvasElement), pending: false },
   };
   const hintStatus = getElement('.challenge-hint-status', HTMLOutputElement);
   const brushCursor = getElement('.challenge-brush-cursor', HTMLSpanElement);
@@ -254,6 +279,14 @@ export const addLocationChallenge = (
     scratchContext.beginPath();
     scratchContext.arc(scratchCover.width / 2, scratchCover.height / 2, 32, 0, Math.PI * 2);
     scratchContext.fill();
+    scratchContext.globalCompositeOperation = 'source-over';
+    scratchContext.setLineDash([6, 5]);
+    scratchContext.lineWidth = 2;
+    scratchContext.strokeStyle = '#f0d9a0';
+    scratchContext.beginPath();
+    scratchContext.arc(scratchCover.width / 2, scratchCover.height / 2, 33, 0, Math.PI * 2);
+    scratchContext.stroke();
+    scratchContext.setLineDash([]);
     initialCoverFraction = remainingCoverFraction(
       scratchContext.getImageData(0, 0, scratchCover.width, scratchCover.height).data
     );
@@ -359,7 +392,10 @@ export const addLocationChallenge = (
     const foreground = foregrounds[Number(map.hasLayer(layers.rivers)) + 2 * Number(map.hasLayer(layers.landmarkMarkers))];
     if (background) previewImage.src = background;
     if (colorImage) colorsImage.src = colorImage;
-    colorsImage.hidden = !activeHints.has('colors') || !colorsVisible;
+    colorsImage.hidden = !activeHints.has('colors') || !map.hasLayer(layers.coloredCountries);
+    for (const kind of overlayKinds) {
+      overlays[kind].canvas.hidden = !activeHints.has(kind) || !map.hasLayer(layers[kind]);
+    }
     if (foreground) foregroundImage.src = foreground;
   };
   const updateGuessSurvey = () => {
@@ -367,7 +403,12 @@ export const addLocationChallenge = (
     const values = [
       { selector: '.challenge-ocean-clue', value: `${Math.round(guessSurvey.oceanPercent)}%`, matches: Math.round(guessSurvey.oceanPercent) === Math.round(snippetClues.oceanPercent) },
       { selector: '.challenge-countries-clue', value: String(guessSurvey.countries), matches: guessSurvey.countries === snippetClues.countries },
-      { selector: '.challenge-population-clue', value: guessSurvey.population ?? '…', matches: guessSurvey.population !== undefined && guessSurvey.population === snippetPopulation },
+      { selector: '.challenge-population-clue', value: guessSurvey.population ? populationLabels[guessSurvey.population] : '…', matches: guessSurvey.population !== undefined && guessSurvey.population === snippetPopulation },
+      { selector: '.challenge-temperature-clue', value: guessSurvey.temperature === null ? 'N/A' : guessSurvey.temperature === undefined ? '…' : formatTemperature(guessSurvey.temperature), matches: typeof guessSurvey.temperature === 'number' && snippetTemperature !== undefined && Math.round(guessSurvey.temperature) === Math.round(snippetTemperature) },
+      { selector: '.challenge-lakes-clue', value: String(guessSurvey.lakes), matches: guessSurvey.lakes === snippetClues.lakes },
+      { selector: '.challenge-rivers-clue', value: String(guessSurvey.rivers), matches: guessSurvey.rivers === snippetClues.rivers },
+      { selector: '.challenge-mountains-clue', value: String(guessSurvey.mountains), matches: guessSurvey.mountains === snippetClues.mountains },
+      { selector: '.challenge-forests-clue', value: String(guessSurvey.forests), matches: guessSurvey.forests === snippetClues.forests },
     ];
     for (const { selector, value, matches } of values) {
       const clue = guessSurvey.element.querySelector(selector);
@@ -379,144 +420,48 @@ export const addLocationChallenge = (
   };
   const hintNames: Record<HintKind, string> = {
     colors: 'Country colors',
+    population: 'Population density',
     temperature: 'Temperature',
   };
-  const updateHintControls = () => {
-    for (const kind of hintKinds) {
-      const details = getElement(`.challenge-hint[data-hint="${kind}"]`, HTMLDetailsElement);
-      const button = details.querySelector('button');
-      const summary = details.querySelector('summary');
-      if (!(button instanceof HTMLButtonElement) || !(summary instanceof HTMLElement)) throw new Error(`Missing ${kind} hint controls.`);
-      const purchased = activeHints.has(kind);
-      const overlay = kind === 'colors' ? undefined : overlays[kind];
-      const visible = overlay ? overlay.visible : colorsVisible;
-      details.classList.toggle('is-active', visible);
-      button.disabled = !target || (submitted && !purchased) || Boolean(overlay?.pending);
-      button.textContent = overlay?.pending ? 'Loading...'
-        : purchased ? (visible ? 'Hide hint' : 'Show hint') : 'Use hint';
-      button.setAttribute('aria-pressed', String(visible));
-      button.setAttribute('aria-label', `${button.textContent}: ${hintNames[kind]}`);
-      summary.setAttribute('aria-label', purchased
-        ? `${visible ? 'Hide' : 'Show'} ${hintNames[kind]} hint`
-        : `${hintNames[kind]} hint`);
-    }
+  const layerFor = (kind: HintKind): L.Layer => kind === 'colors' ? layers.coloredCountries : layers[kind];
+  const chargeFilter = (kind: HintKind) => {
+    activeHints.add(kind);
+    hintStatus.textContent = `${hintNames[kind]} filter used: -${hintCosts[kind]} base points.`;
+    updatePreview();
   };
-  const applyOverlayHint = async (kind: OverlayHintKind) => {
+  const purchaseOverlay = async (kind: OverlayHintKind) => {
     const overlay = overlays[kind];
-    if (!target || overlay.pending || submitted || activeHints.has(kind)) return;
+    if (!target || overlay.pending) return;
     const round = generation;
     const currentTarget = target;
     overlay.pending = true;
     hintStatus.textContent = `Loading ${hintNames[kind].toLowerCase()}...`;
-    updateHintControls();
     try {
       const renderer = await overlayLoaders[kind]();
       const image = await renderer.load();
       if (destroyed || round !== generation || submitted || target !== currentTarget) return;
       renderer.draw(image, overlay.canvas, currentTarget);
-      activeHints.add(kind);
-      overlay.visible = true;
-      overlay.canvas.hidden = false;
-      hintStatus.textContent = `${hintNames[kind]} hint used: -${hintCosts[kind]} base points.`;
+      chargeFilter(kind);
     } catch (error) {
       if (destroyed || round !== generation) return;
-      hintStatus.textContent = `Could not load ${hintNames[kind].toLowerCase()}. No points were charged; try again.`;
+      hintStatus.textContent = `Could not load ${hintNames[kind].toLowerCase()}. No points were charged; toggle the filter to retry.`;
       console.error(`Unable to load ${hintNames[kind].toLowerCase()}:`, error);
     } finally {
-      if (!destroyed && round === generation) {
-        overlay.pending = false;
-        updateHintControls();
-      }
+      if (!destroyed && round === generation) overlay.pending = false;
     }
   };
-  const applyHint = (kind: HintKind) => {
+  // The first time a paid filter is turned on during a round it is charged; later toggles are free.
+  const syncFilters = () => {
     if (!target || !snippetClues) return;
-    if (kind === 'colors' && activeHints.has(kind)) {
-      colorsVisible = !colorsVisible;
-      updatePreview();
-      updateHintControls();
-      hintStatus.textContent = `${hintNames[kind]} ${colorsVisible ? 'shown' : 'hidden'}.`;
-      return;
+    if (!submitted) {
+      for (const kind of hintKinds) {
+        if (!map.hasLayer(layerFor(kind)) || activeHints.has(kind)) continue;
+        if (kind === 'colors') chargeFilter(kind);
+        else void purchaseOverlay(kind);
+      }
     }
-    if (kind !== 'colors' && activeHints.has(kind)) {
-      const overlay = overlays[kind];
-      overlay.visible = !overlay.visible;
-      overlay.canvas.hidden = !overlay.visible;
-      hintStatus.textContent = `${hintNames[kind]} ${overlay.visible ? 'shown' : 'hidden'}.`;
-      updateHintControls();
-      return;
-    }
-    if (submitted || activeHints.has(kind)) return;
-    if (kind !== 'colors') {
-      void applyOverlayHint(kind);
-      return;
-    }
-    activeHints.add(kind);
-    colorsVisible = true;
     updatePreview();
-    updateHintControls();
-    hintStatus.textContent = `${hintNames[kind]} hint used: -${hintCosts[kind]} base points.`;
   };
-  for (const kind of hintKinds) {
-    const details = getElement(`.challenge-hint[data-hint="${kind}"]`, HTMLDetailsElement);
-    const summary = details.querySelector('summary');
-    const button = details.querySelector('button');
-    if (!(summary instanceof HTMLElement) || !(button instanceof HTMLButtonElement)) {
-      throw new Error(`Missing ${kind} hint controls.`);
-    }
-    let drag: { pointerId: number; x: number; y: number; moved: boolean } | undefined;
-    let suppressClick = false;
-    summary.addEventListener('pointerdown', (event) => {
-      suppressClick = false;
-      if (event.button !== 0 || !target || submitted || activeHints.has(kind)) return;
-      drag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
-      summary.setPointerCapture(event.pointerId);
-    });
-    summary.addEventListener('pointermove', (event) => {
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) >= 6) {
-        drag.moved = true;
-        details.classList.add('is-dragging');
-        summary.style.transform = `translate(${event.clientX - drag.x}px, ${event.clientY - drag.y}px)`;
-      }
-    });
-    summary.addEventListener('pointerup', (event) => {
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      if (drag.moved) {
-        suppressClick = true;
-        const bounds = previewFrame.getBoundingClientRect();
-        if (event.clientX >= bounds.left && event.clientX <= bounds.right
-          && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
-          applyHint(kind);
-          details.open = false;
-        } else {
-          hintStatus.textContent = 'Drop the hint on the map snippet to use it.';
-        }
-      }
-      drag = undefined;
-      details.classList.remove('is-dragging');
-      summary.style.transform = '';
-    });
-    summary.addEventListener('pointercancel', () => {
-      drag = undefined;
-      details.classList.remove('is-dragging');
-      summary.style.transform = '';
-    });
-    summary.addEventListener('click', (event) => {
-      if (suppressClick) {
-        event.preventDefault();
-        suppressClick = false;
-      } else if (activeHints.has(kind)) {
-        event.preventDefault();
-        details.open = false;
-        applyHint(kind);
-      }
-    });
-    button.addEventListener('click', () => {
-      applyHint(kind);
-      details.open = false;
-    });
-  }
 
   const startRound = async () => {
     const round = ++generation;
@@ -529,24 +474,26 @@ export const addLocationChallenge = (
     background = '';
     colorImage = '';
     foregrounds = [];
-    colorsVisible = false;
     snippetCapitals.replaceChildren();
     snippetClues = undefined;
     snippetPopulation = undefined;
+    snippetTemperature = undefined;
     guessGeneration += 1;
     guessSurvey = undefined;
     for (const kind of overlayKinds) {
       const overlay = overlays[kind];
       overlay.pending = false;
-      overlay.visible = false;
       overlay.canvas.hidden = true;
     }
     activeHints.clear();
+    for (const kind of hintKinds) map.removeLayer(layerFor(kind));
     populationClue.textContent = '…';
     surveyPopulation.textContent = 'Loading';
+    temperatureClue.textContent = '…';
+    surveyTemperature.textContent = 'Loading';
+    temperatureClueLabel.setAttribute('aria-label', 'Average temperature: loading');
     populationClueLabel.setAttribute('aria-label', 'Population density: loading');
     hintStatus.textContent = '';
-    updateHintControls();
     answerLayers.clearLayers();
     scratchStart = undefined;
     scratched = false;
@@ -585,14 +532,22 @@ export const addLocationChallenge = (
         countriesClue.textContent = String(snippet.clues.countries);
         surveyOcean.textContent = oceanClue.textContent;
         surveyCountries.textContent = countriesClue.textContent;
+        lakesClue.textContent = String(snippet.clues.lakes);
+        riversClue.textContent = String(snippet.clues.rivers);
         mountainsClue.textContent = String(snippet.clues.mountains);
         forestsClue.textContent = String(snippet.clues.forests);
+        for (const { clue, survey } of surveyFeatureValues) survey.textContent = clue.textContent;
+        for (const { label, element } of [
+          { label: 'Lakes', element: lakesClue }, { label: 'Rivers', element: riversClue },
+          { label: 'Mountains', element: mountainsClue }, { label: 'Forests', element: forestsClue },
+        ]) {
+          element.parentElement?.setAttribute('aria-label', `${label}: ${element.textContent}`);
+        }
         oceanClueLabel.setAttribute('aria-label', `Ocean: ${oceanClue.textContent}`);
         countriesClueLabel.setAttribute('aria-label', `Countries: ${countriesClue.textContent}`);
         dialogClues.hidden = false;
         result.hidden = true;
-        updateHintControls();
-        updatePreview();
+        syncFilters();
         void (async () => {
           try {
             const population = await import('./population-count');
@@ -602,8 +557,8 @@ export const addLocationChallenge = (
             const value = population.populationBracket(population.estimatePopulation(counts, bounds), bounds, snippet.clues.oceanPercent);
             snippetPopulation = value;
             updateGuessSurvey();
-            populationClue.textContent = value;
-            surveyPopulation.textContent = value;
+            populationClue.textContent = populationLabels[value];
+            surveyPopulation.textContent = populationLabels[value];
             populationClueLabel.setAttribute('aria-label', `Population density: ${value}`);
           } catch (error) {
             if (destroyed || round !== generation) return;
@@ -611,6 +566,24 @@ export const addLocationChallenge = (
             surveyPopulation.textContent = 'Unavailable';
             populationClueLabel.setAttribute('aria-label', 'Population density unavailable');
             console.error('Unable to load snippet population:', error);
+          }
+        })();
+        void (async () => {
+          try {
+            const temperature = await import('./temperature-heatmap');
+            const image = await temperature.loadTemperatureImage();
+            if (destroyed || round !== generation) return;
+            snippetTemperature = temperature.estimateAverageTemperature(image, nextTarget);
+            temperatureClue.textContent = formatTemperature(snippetTemperature);
+            surveyTemperature.textContent = temperatureClue.textContent;
+            temperatureClueLabel.setAttribute('aria-label', `Average land temperature: ${temperatureClue.textContent}`);
+            updateGuessSurvey();
+          } catch (error) {
+            if (destroyed || round !== generation) return;
+            temperatureClue.textContent = 'N/A';
+            surveyTemperature.textContent = 'Unavailable';
+            temperatureClueLabel.setAttribute('aria-label', 'Average temperature unavailable');
+            console.error('Unable to calculate snippet temperature:', error);
           }
         })();
         return;
@@ -649,9 +622,20 @@ export const addLocationChallenge = (
       element.setAttribute('aria-label', 'Guess land survey');
       element.innerHTML = `
         <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(MapPin, 'currentColor')}</span>
+        <div class="challenge-survey-rows">
+        <div class="challenge-survey-values">
         <span class="challenge-clue challenge-ocean-clue" aria-label="Ocean"><span aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span><span></span></span>
         <span class="challenge-clue challenge-countries-clue" aria-label="Countries"><span aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span><span></span></span>
-        <span class="challenge-clue challenge-population-clue" aria-label="Population density"><span aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span><span></span></span>`;
+        <span class="challenge-clue challenge-population-clue" aria-label="Population density"><span aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span><span></span></span>
+        <span class="challenge-clue challenge-temperature-clue" aria-label="Average land temperature"><span aria-hidden="true">${matitaSvg(Thermometer, 'currentColor')}</span><span></span></span>
+        </div>
+        <div class="challenge-survey-features">
+        <span class="challenge-clue challenge-lakes-clue" aria-label="Lakes"><span aria-hidden="true">${matitaSvg(Fish, 'currentColor')}</span><span></span></span>
+        <span class="challenge-clue challenge-rivers-clue" aria-label="Rivers"><span aria-hidden="true">${matitaSvg(Droplet, 'currentColor')}</span><span></span></span>
+        <span class="challenge-clue challenge-mountains-clue" aria-label="Mountains"><span aria-hidden="true">${matitaSvg(Mountain, 'currentColor')}</span><span></span></span>
+        <span class="challenge-clue challenge-forests-clue" aria-label="Forests"><span aria-hidden="true">${matitaSvg(Tree, 'currentColor')}</span><span></span></span>
+        </div>
+        </div>`;
       guessSurvey = { ...survey, element };
       updateGuessSurvey();
       L.marker([bounds.getNorth(), currentGuess.lng], {
@@ -674,6 +658,20 @@ export const addLocationChallenge = (
           console.error('Unable to load guess population density:', error);
         }
       })();
+      void (async () => {
+        try {
+          const temperature = await import('./temperature-heatmap');
+          const image = await temperature.loadTemperatureImage();
+          if (destroyed || request !== guessGeneration || !guessSurvey) return;
+          guessSurvey.temperature = temperature.estimateAverageTemperature(image, currentGuess) ?? null;
+          updateGuessSurvey();
+        } catch (error) {
+          if (destroyed || request !== guessGeneration || !guessSurvey) return;
+          guessSurvey.temperature = null;
+          updateGuessSurvey();
+          console.error('Unable to calculate guess temperature:', error);
+        }
+      })();
     } catch (error) {
       result.hidden = false;
       result.textContent = 'Could not calculate the guess survey.';
@@ -692,7 +690,7 @@ export const addLocationChallenge = (
   };
   const onMapClick = (event: L.LeafletMouseEvent) => placeGuess(event.latlng);
   const onOverlayChange = () => {
-    if (target) updatePreview();
+    if (target) syncFilters();
   };
   map.on('click', onMapClick);
   map.on('overlayadd overlayremove', onOverlayChange);
@@ -701,9 +699,8 @@ export const addLocationChallenge = (
     if (!target || !guess || submitted) return;
     submitted = true;
     if (overlayKinds.some((kind) => overlays[kind].pending)) {
-      hintStatus.textContent = 'Loading hints were not used before submitting; no points were charged for them.';
+      hintStatus.textContent = 'Loading filters were not used before submitting; no points were charged for them.';
     }
-    updateHintControls();
     submitButton.hidden = true;
     const distance = target.distanceTo(guess) / 1000;
     updateProgress();
@@ -754,6 +751,7 @@ export const addLocationChallenge = (
   return {
     layer: enabled,
     logoElement,
+    isFilterPurchased: (kind: HintKind) => activeHints.has(kind),
     remove: () => {
       destroyed = true;
       guessGeneration += 1;

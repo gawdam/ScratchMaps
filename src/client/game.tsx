@@ -7,7 +7,7 @@ import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { Circle, Info } from '@matita/icons';
-import { PlopProvider, Tag, WordSticker } from '@plop-ui/react';
+import { PlopProvider, Progress, Tag, WordSticker } from '@plop-ui/react';
 import L, { type StyleFunction } from 'leaflet';
 import type { Feature, MultiLineString } from 'geojson';
 import { colorCountries, getCountryCoastline, nationPalette } from './country-colors';
@@ -17,6 +17,8 @@ import { landmarks, visibleLandmarks } from './landmarks';
 import { addLocationChallenge } from './location-challenge';
 import { coastlineContours, defaultMapColors, landBorderShading, mapCoastShadow, mapInk, mapOceanDeep } from './map-style';
 import { createMapFilters } from './map-filters';
+import { isTutorialComplete } from './tutorial-storage';
+import { Tutorial } from './tutorial';
 import { countryLabelInBounds, prepareCountryLabel, showDetailNames, type MapLabel } from './map-labels';
 import riverLabels from './river-label-data.json';
 import { getRiverStyle } from './river-style';
@@ -35,23 +37,70 @@ export const App = () => {
   const mapElement = useRef<HTMLDivElement>(null);
   const [challengeLogo, setChallengeLogo] = useState<HTMLDivElement | null>(null);
 
-  const [progress, setProgress] = useState(0);
+  const [progress, setProgress] = useState(8);
+  const [shownProgress, setShownProgress] = useState(0);
+  const [renderedProgress, setRenderedProgress] = useState(0);
+  const loadingElement = useRef<HTMLDivElement>(null);
   const [assetsLoaded, setAssetsLoaded] = useState(false);
   const [loadingDone, setLoadingDone] = useState(false);
+  const [tutorialDismissed, setTutorialDismissed] = useState(isTutorialComplete);
+
+  useEffect(() => {
+    let frame = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const elapsed = Math.min(now - last, 100);
+      last = now;
+      setShownProgress((current) => {
+        const gap = progress - current;
+        if (gap < 0.1) return progress;
+        return Math.min(progress, current + Math.max(gap * (1 - Math.exp(-elapsed / 350)), elapsed * 0.004));
+      });
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [progress]);
+
+  useEffect(() => {
+    if (loadingDone) return;
+    // Read the fill's rendered width so the text matches the transitioning bar.
+    let frame = 0;
+    const measure = () => {
+      const fill = loadingElement.current?.querySelector('.Progress_fill');
+      const track = loadingElement.current?.querySelector('.Progress_track');
+      if (fill && track) {
+        const full = track.getBoundingClientRect().width - 8;
+        const rendered = full > 0 ? Math.min(100, Math.max(0, (fill.getBoundingClientRect().width / full) * 100)) : 0;
+        setRenderedProgress(rendered);
+        if (shownProgress >= 100 && rendered >= 99.5) {
+          setLoadingDone(true);
+          return;
+        }
+      }
+      frame = requestAnimationFrame(measure);
+    };
+    frame = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(frame);
+  }, [shownProgress, loadingDone]);
 
   useEffect(() => {
     let cancelled = false;
     const steps = [
-      () => Promise.all([document.fonts.load('16px "IM Fell English"'), document.fonts.load('italic 16px "IM Fell English"')]),
-      () => import('./population-count').then((module) => module.loadPopulationCounts()),
+      { weight: 40, load: () => Promise.all([document.fonts.load('16px "IM Fell English"'), document.fonts.load('italic 16px "IM Fell English"')]) },
+      { weight: 42, load: () => import('./population-count').then((module) => module.loadPopulationCounts()) },
     ];
     const run = async () => {
-      for (const [index, step] of steps.entries()) {
-        await step().catch((error: unknown) => console.error('Unable to preload asset:', error));
+      let total = 8;
+      for (const step of steps) {
+        await step.load().catch((error: unknown) => console.error('Unable to preload asset:', error));
         if (cancelled) return;
-        setProgress(Math.round(((index + 1) / (steps.length + 1)) * 90));
+        total += step.weight;
+        setProgress(total);
       }
-      setAssetsLoaded(true);
+      // Give the bar time to catch up before the synchronous map build blocks painting.
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (!cancelled) setAssetsLoaded(true);
     };
     void run();
     return () => { cancelled = true; };
@@ -494,13 +543,6 @@ export const App = () => {
       },
       interactive: false,
     }).addTo(map);
-    const challenge = addLocationChallenge(map, {
-      coloredCountries,
-      rivers,
-      landmarkMarkers,
-      capitalMarkers,
-    }, countryColors, countryCoastline, landmarkAssets, mapColors);
-    setChallengeLogo(challenge.logoElement);
     let disposed = false;
     const overlayStatus = L.DomUtil.create('output', 'map-overlay-status', mapContainer);
     overlayStatus.setAttribute('role', 'status');
@@ -532,9 +574,18 @@ export const App = () => {
       const renderer = await import('./temperature-heatmap');
       return { image: await renderer.loadTemperatureImage(), create: renderer.createTemperatureMapLayer };
     });
+    const challenge = addLocationChallenge(map, {
+      coloredCountries,
+      rivers,
+      landmarkMarkers,
+      capitalMarkers,
+      population,
+      temperature,
+    }, countryColors, countryCoastline, landmarkAssets, mapColors);
+    setChallengeLogo(challenge.logoElement);
     const filterControl = createMapFilters(map, {
       colors: coloredCountries, rivers, landmarks: landmarkMarkers, capitals: capitalMarkers, names, population, temperature,
-    }).addTo(map);
+    }, challenge.isFilterPurchased).addTo(map);
     const creditsControl = new L.Control({ position: 'bottomleft' });
     creditsControl.onAdd = () => {
       const credits = L.DomUtil.create('details', 'map-credits');
@@ -551,9 +602,7 @@ export const App = () => {
     };
     map.on('zoomend', updateFeatureStyles);
     setProgress(100);
-    const finish = window.setTimeout(() => setLoadingDone(true), 350);
     return () => {
-      window.clearTimeout(finish);
       disposed = true;
       overlayStatus.remove();
       map.off('zoomend', updateFeatureStyles);
@@ -584,11 +633,11 @@ export const App = () => {
           aria-label="Interactive world map. Click to place a location guess, or zoom and drag to explore."
         />
         {challengeLogo && createPortal(<ScratchMapsLogo />, challengeLogo)}
+        {loadingDone && !tutorialDismissed && <Tutorial onFinish={() => setTutorialDismissed(true)} />}
         {!loadingDone && (
-          <div className="loading-screen" role="progressbar" aria-label="Generating map" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+          <div className="loading-screen" ref={loadingElement}>
             <ScratchMapsLogo />
-            <div className="loading-track"><div className="loading-fill" style={{ width: `${progress}%` }} /></div>
-            <p className="loading-text">Generating map… {progress}%</p>
+            <Progress className="loading-progress" label="Generating map" value={shownProgress} valueText={`${Math.round(renderedProgress)}%`} tone="tomato" solid />
           </div>
         )}
       </main>

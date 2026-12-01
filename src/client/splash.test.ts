@@ -25,7 +25,7 @@ afterEach(() => {
 });
 
 describe('Splash', () => {
-  it('starts the game and keeps the Docs link working', async () => {
+  it('starts the game and has no footer link buttons', async () => {
     document.body.innerHTML = '<div id="root"></div>';
 
     // `src/splash.tsx` renders immediately on import (createRoot(...).render(...))
@@ -40,16 +40,7 @@ describe('Splash', () => {
     startButton!.click();
     expect(requestExpandedModeMock).toHaveBeenCalledWith(expect.any(MouseEvent), 'game');
 
-    const docsButton = buttons.find(
-      (b) => /docs/i.test(b.textContent ?? '')
-    );
-    expect(docsButton).toBeTruthy();
-
-    docsButton!.click();
-
-    expect(navigateToMock).toHaveBeenCalledTimes(1);
-    expect(navigateToMock).toHaveBeenCalledWith(
-      'https://developers.reddit.com/docs'
-    );
+    expect(buttons.some((b) => /docs|devvit|discord/i.test(b.textContent ?? ''))).toBe(false);
+    expect(navigateToMock).not.toHaveBeenCalled();
   });
 });

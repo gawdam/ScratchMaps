@@ -19,7 +19,7 @@ const imageWidth = tileWidth * imageScale;
 const imageHeight = tileHeight * imageScale;
 
 export type LandmarkAssets = Record<LandmarkKind, { url: string; size: number; color: string }>;
-export type SnippetClues = { oceanPercent: number; countries: number; mountains: number; forests: number; rivers: number };
+export type SnippetClues = { oceanPercent: number; countries: number; lakes: number; mountains: number; forests: number; rivers: number };
 export type SnippetRender = { background: string; colors: string; foregrounds: string[]; clues: SnippetClues };
 
 export const oceanPercentFromLandPixels = (pixels: Uint8ClampedArray): number => {
@@ -160,7 +160,7 @@ const makeShapes = (collection: FeatureCollection): Shape[] =>
   collection.features.map(makeShape).filter((shape): shape is Shape => shape !== undefined);
 
 type SurveyShapes = { countries: Shape[]; lakes: Shape[] };
-type SurveyResult = { oceanPercent: number; countries: number; antarctica: boolean };
+type SurveyResult = { oceanPercent: number; countries: number; lakes: number; antarctica: boolean };
 
 const surveyShapes = (shapes: SurveyShapes, origin: L.Point): SurveyResult => {
   const world = 256 * 2 ** imageZoom;
@@ -168,6 +168,7 @@ const surveyShapes = (shapes: SurveyShapes, origin: L.Point): SurveyResult => {
   const land = makeCanvas(imageWidth, imageHeight, true);
   const countryMask = makeCanvas(imageWidth, imageHeight, true);
   const names = new Set<string>();
+  const lakeFeatures = new Set<Feature>();
   const offsets = [-world, 0, world];
   for (const shape of shapes.countries) {
     for (const offset of offsets) {
@@ -190,6 +191,18 @@ const surveyShapes = (shapes: SurveyShapes, origin: L.Point): SurveyResult => {
     for (const offset of offsets) {
       const { min, max } = shape.bounds;
       if (!min || !max || !L.bounds(min.add([offset, 0]), max.add([offset, 0])).intersects(view)) continue;
+      const left = Math.max(0, Math.floor(min.x + offset - origin.x));
+      const top = Math.max(0, Math.floor(min.y - origin.y));
+      const right = Math.min(imageWidth, Math.ceil(max.x + offset - origin.x));
+      const bottom = Math.min(imageHeight, Math.ceil(max.y - origin.y));
+      if (right <= left || bottom <= top) continue;
+      countryMask.context.clearRect(left, top, right - left, bottom - top);
+      countryMask.context.setTransform(1, 0, 0, 1, offset - origin.x, -origin.y);
+      countryMask.context.fill(shape.path, 'evenodd');
+      countryMask.context.resetTransform();
+      if (countryMask.context.getImageData(left, top, right - left, bottom - top).data.some((value, index) => index % 4 === 3 && value > 0)) {
+        lakeFeatures.add(shape.feature);
+      }
       land.context.setTransform(1, 0, 0, 1, offset - origin.x, -origin.y);
       land.context.fill(shape.path, 'evenodd');
     }
@@ -197,17 +210,28 @@ const surveyShapes = (shapes: SurveyShapes, origin: L.Point): SurveyResult => {
   return {
     oceanPercent: oceanPercentFromLandPixels(land.context.getImageData(0, 0, imageWidth, imageHeight).data),
     countries: names.size,
+    lakes: lakeFeatures.size,
     antarctica: names.has('Antarctica'),
   };
 };
 
-export const createLandSurveyor = () => {
-  let shapes: SurveyShapes | undefined;
-  return (center: L.LatLng): SurveyResult => {
-    shapes ??= { countries: makeShapes(worldCountries), lakes: makeShapes(worldLakes) };
+export type GuessSurveyResult = SurveyResult & { rivers: number; mountains: number; forests: number };
+
+export const createLandSurveyor = (minZoom: number) => {
+  let shapes: (SurveyShapes & { rivers: Shape[] }) | undefined;
+  return (center: L.LatLng): GuessSurveyResult => {
+    shapes ??= { countries: makeShapes(worldCountries), lakes: makeShapes(worldLakes), rivers: makeShapes(worldRivers) };
     const wrapped = L.latLng(center.lat, ((center.lng + 180) % 360 + 360) % 360 - 180);
     const origin = L.CRS.EPSG3857.latLngToPoint(wrapped, imageZoom).subtract([imageWidth / 2, imageHeight / 2]);
-    return surveyShapes(shapes, origin);
+    const projectLandmark = (point: { lat: number; lng: number }) => {
+      const projected = L.CRS.EPSG3857.latLngToPoint(L.latLng(point.lat, point.lng), imageZoom);
+      return { x: (projected.x - origin.x) / imageScale, y: (projected.y - origin.y) / imageScale };
+    };
+    const bounds = L.bounds(origin, origin.add([imageWidth, imageHeight]));
+    const shown = visibleLandmarks(landmarks, projectLandmark, { x: snippetWidth, y: snippetHeight }, snippetZoom, minZoom);
+    const { mountains, forests } = countSnippetLandmarks(shown, projectLandmark);
+    const rivers = shapes.rivers.filter((shape) => shape.bounds.intersects(bounds) && riverIntersectsBounds(shape.feature, bounds)).length;
+    return { ...surveyShapes(shapes, origin), rivers, mountains, forests };
   };
 };
 
@@ -274,6 +298,7 @@ export const createSnippetRenderer = (
     const clues = {
       oceanPercent: survey.oceanPercent,
       countries: survey.countries,
+      lakes: survey.lakes,
       ...countSnippetLandmarks(shownLandmarks, projectLandmark),
       rivers: riverShapes.filter((shape) => riverIntersectsBounds(shape.feature, snippetBounds)).length,
     };

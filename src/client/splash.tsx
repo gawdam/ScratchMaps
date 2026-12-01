@@ -1,6 +1,6 @@
 import './index.css';
 
-import { context, navigateTo, requestExpandedMode } from '@devvit/web/client';
+import { context, requestExpandedMode } from '@devvit/web/client';
 import { Button, PlopProvider, Tag, WordSticker } from '@plop-ui/react';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -25,11 +25,6 @@ export const Splash = () => {
             Tap to start
           </Button>
         </div>
-        <footer className="splash-footer">
-          <Button variant="plain" size="sm" tilt={-1} onClick={() => navigateTo('https://developers.reddit.com/docs')}>Docs</Button>
-          <Button variant="plain" size="sm" tilt={1} onClick={() => navigateTo('https://www.reddit.com/r/Devvit')}>r/Devvit</Button>
-          <Button variant="plain" size="sm" tilt={-1} onClick={() => navigateTo('https://discord.com/invite/R7yu2wh9Qz')}>Discord</Button>
-        </footer>
       </main>
     </PlopProvider>
   );
