@@ -1,15 +1,22 @@
 import 'leaflet/dist/leaflet.css';
+import '@fontsource/im-fell-english/400.css';
+import '@fontsource/im-fell-english/400-italic.css';
 import './index.css';
 
-import { StrictMode, useEffect, useRef } from 'react';
+import { StrictMode, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
-import { Filter, Mountain, Palette, Text, Tree, Waves, ZoomIn, ZoomOut } from '@matita/icons';
+import { Circle, Info } from '@matita/icons';
 import { PlopProvider, Tag, WordSticker } from '@plop-ui/react';
 import L, { type StyleFunction } from 'leaflet';
+import type { Feature, MultiLineString } from 'geojson';
 import { colorCountries, getCountryCoastline, nationPalette } from './country-colors';
+import capitals from './capital-data.json';
 import { matitaSvg } from './icon-svg';
 import { landmarks, visibleLandmarks } from './landmarks';
 import { addLocationChallenge } from './location-challenge';
+import { coastlineContours, defaultMapColors, landBorderShading, mapCoastShadow, mapInk, mapOceanDeep } from './map-style';
+import { createMapFilters } from './map-filters';
 import { countryLabelInBounds, prepareCountryLabel, showDetailNames, type MapLabel } from './map-labels';
 import riverLabels from './river-label-data.json';
 import { getRiverStyle } from './river-style';
@@ -18,19 +25,44 @@ import { worldCountries } from './world-countries';
 import { worldLakes, worldRivers } from './world-water';
 
 const landmarkAssets: LandmarkAssets = {
-  mountain: { url: new URL('../../icons/mountains.png', import.meta.url).href, color: '#313131', size: 42 },
-  forest: { url: new URL('../../icons/trees.png', import.meta.url).href, color: '#313131', size: 25.2 },
+  mountain: { url: new URL('../../icons/mountains.png', import.meta.url).href, color: mapInk, size: 42 },
+  forest: { url: new URL('../../icons/trees.png', import.meta.url).href, color: mapInk, size: 25.2 },
 };
-const oceanColor = '#928D79';
+
+const ScratchMapsLogo = () => <WordSticker tone="mustard" size={30} tilt={-2}>Scratch Maps</WordSticker>;
 
 export const App = () => {
   const mapElement = useRef<HTMLDivElement>(null);
+  const [challengeLogo, setChallengeLogo] = useState<HTMLDivElement | null>(null);
+
+  const [progress, setProgress] = useState(0);
+  const [assetsLoaded, setAssetsLoaded] = useState(false);
+  const [loadingDone, setLoadingDone] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const steps = [
+      () => Promise.all([document.fonts.load('16px "IM Fell English"'), document.fonts.load('italic 16px "IM Fell English"')]),
+      () => import('./population-count').then((module) => module.loadPopulationCounts()),
+    ];
+    const run = async () => {
+      for (const [index, step] of steps.entries()) {
+        await step().catch((error: unknown) => console.error('Unable to preload asset:', error));
+        if (cancelled) return;
+        setProgress(Math.round(((index + 1) / (steps.length + 1)) * 90));
+      }
+      setAssetsLoaded(true);
+    };
+    void run();
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     const mapContainer = mapElement.current;
-    if (!mapContainer) {
+    if (!mapContainer || !assetsLoaded) {
       return;
     }
+    const mapColors = defaultMapColors;
 
     const worldBounds = L.latLngBounds([
       [-85.05112878, -180],
@@ -64,7 +96,8 @@ export const App = () => {
       const base = document.createElementNS(svgNamespace, 'rect');
       base.setAttribute('width', '32');
       base.setAttribute('height', '32');
-      base.setAttribute('fill', '#e4c27e');
+      base.setAttribute('fill', mapColors.land);
+      base.classList.add('map-land-color');
       pattern.append(base);
 
       for (const [path, opacity] of [
@@ -75,7 +108,7 @@ export const App = () => {
         const grain = document.createElementNS(svgNamespace, 'path');
         grain.setAttribute('d', path);
         grain.setAttribute('fill', 'none');
-        grain.setAttribute('stroke', '#754b27');
+        grain.setAttribute('stroke', mapCoastShadow);
         grain.setAttribute('stroke-width', '0.7');
         grain.setAttribute('opacity', opacity);
         pattern.append(grain);
@@ -87,6 +120,10 @@ export const App = () => {
 
     const coastlineShadowPane = map.createPane('map-coastline-shadow');
     coastlineShadowPane.style.zIndex = '405';
+    const contourPane = map.createPane('map-ocean-contours');
+    contourPane.style.zIndex = '406';
+    const landShadePane = map.createPane('map-land-shading');
+    landShadePane.style.zIndex = '420';
     const coastlinePane = map.createPane('map-coastline');
     coastlinePane.style.zIndex = '630';
     const borderPane = map.createPane('map-borders');
@@ -120,7 +157,7 @@ export const App = () => {
       outerBlur.setAttribute('result', 'outer-blur');
 
       const outerColor = document.createElementNS(svgNamespace, 'feFlood');
-      outerColor.setAttribute('flood-color', '#3b2314');
+      outerColor.setAttribute('flood-color', mapCoastShadow);
       outerColor.setAttribute('flood-opacity', '0.08');
       outerColor.setAttribute('result', 'outer-color');
 
@@ -142,7 +179,7 @@ export const App = () => {
       midBlur.setAttribute('result', 'mid-blur');
 
       const midColor = document.createElementNS(svgNamespace, 'feFlood');
-      midColor.setAttribute('flood-color', '#3b2314');
+      midColor.setAttribute('flood-color', mapCoastShadow);
       midColor.setAttribute('flood-opacity', '0.16');
       midColor.setAttribute('result', 'mid-color');
 
@@ -175,42 +212,49 @@ export const App = () => {
     }
     const countryCoastline = getCountryCoastline(worldCountries);
     const countryColors = colorCountries(worldCountries);
-
-    let zoomLevel: HTMLOutputElement | null = null;
-    const updateZoomLevel = () => {
-      if (zoomLevel) {
-        zoomLevel.value = map.getZoom().toFixed(1);
+    const contourRenderer = L.svg({ pane: 'map-ocean-contours', padding: 0.3 }).addTo(map);
+    const landShadeRenderer = L.canvas({ pane: 'map-land-shading' }).addTo(map);
+    const contourGeometry: Feature<MultiLineString> = {
+      type: 'Feature',
+      properties: {},
+      geometry: {
+        type: 'MultiLineString',
+        coordinates: countryCoastline.features.map((feature) => feature.geometry.coordinates),
+      },
+    };
+    const contourLayer = L.geoJSON(contourGeometry, {
+      style: { renderer: contourRenderer, stroke: false, fill: false },
+      interactive: false,
+    }).addTo(map);
+    const contourPath = contourLayer.getLayers()[0];
+    if (!(contourPath instanceof L.Path)) throw new Error('Unable to render ocean contours.');
+    const contourElement = contourPath.getElement();
+    const contourGroup = contourElement?.parentElement;
+    if (!contourElement || !contourGroup) throw new Error('Unable to render ocean contour paths.');
+    const contourId = `ocean-contour-${L.stamp(map)}`;
+    contourElement.id = contourId;
+    contourElement.removeAttribute('stroke');
+    // Leaflet updates this one path on movement; each visible stroke reuses its geometry.
+    const contourDefs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+    contourGroup.append(contourDefs);
+    contourDefs.append(contourElement);
+    for (const width of coastlineContours) {
+      for (const [color, weight, opacity] of [
+        [mapOceanDeep, width + 1.5, 0.75],
+        [mapColors.ocean, width, 1],
+      ] satisfies [string, number, number][]) {
+        const stroke = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+        stroke.setAttribute('href', `#${contourId}`);
+        stroke.setAttribute('fill', 'none');
+        stroke.setAttribute('stroke', color);
+        stroke.setAttribute('stroke-width', String(weight));
+        stroke.setAttribute('stroke-opacity', String(opacity));
+        stroke.setAttribute('stroke-linecap', 'round');
+        stroke.setAttribute('stroke-linejoin', 'round');
+        stroke.setAttribute('pointer-events', 'none');
+        contourGroup.append(stroke);
       }
-    };
-    const zoomControl = new L.Control({ position: 'topright' });
-    zoomControl.onAdd = () => {
-      const container = L.DomUtil.create('div', 'leaflet-bar map-zoom-control');
-      const zoomIn = L.DomUtil.create('button', 'map-zoom-control__button');
-      zoomIn.type = 'button';
-      zoomIn.innerHTML = matitaSvg(ZoomIn, '#2c1c0e');
-      zoomIn.title = 'Zoom in';
-      zoomIn.setAttribute('aria-label', 'Zoom in');
-      zoomIn.addEventListener('click', () => map.zoomIn());
-
-      zoomLevel = L.DomUtil.create('output', 'map-zoom-control__level');
-      zoomLevel.setAttribute('aria-label', 'Current zoom level');
-      zoomLevel.setAttribute('aria-live', 'polite');
-
-      const zoomOut = L.DomUtil.create('button', 'map-zoom-control__button');
-      zoomOut.type = 'button';
-      zoomOut.innerHTML = matitaSvg(ZoomOut, '#2c1c0e');
-      zoomOut.title = 'Zoom out';
-      zoomOut.setAttribute('aria-label', 'Zoom out');
-      zoomOut.addEventListener('click', () => map.zoomOut());
-
-      container.append(zoomIn, zoomLevel, zoomOut);
-      L.DomEvent.disableClickPropagation(container);
-      L.DomEvent.disableScrollPropagation(container);
-      updateZoomLevel();
-      return container;
-    };
-    zoomControl.addTo(map);
-    map.on('zoomend', updateZoomLevel);
+    }
 
     type WaterProperties = { min_zoom: number };
 
@@ -218,7 +262,7 @@ export const App = () => {
       style: {
         renderer: countryRenderer,
         stroke: false,
-        fillColor: '#e4c27e',
+        fillColor: mapColors.land,
         fillOpacity: 1,
       },
       interactive: false,
@@ -253,8 +297,8 @@ export const App = () => {
 
       return {
         renderer: waterRenderer,
-        color: '#5a3d22',
-        fillColor: oceanColor,
+        color: mapCoastShadow,
+        fillColor: mapColors.ocean,
         fillOpacity: visible ? 0.84 : 0,
         opacity: visible ? 1 : 0,
         weight: 0.45,
@@ -269,6 +313,7 @@ export const App = () => {
     const lakes = L.geoJSON(worldLakes, { style: lakeStyle }).addTo(map);
     const rivers = L.geoJSON(worldRivers, { style: riverStyle }).addTo(map);
     const landmarkMarkers = L.layerGroup().addTo(map);
+    const capitalMarkers = L.layerGroup().addTo(map);
     const names = L.layerGroup().addTo(map);
     const namesPane = map.createPane('map-names');
     namesPane.style.zIndex = '645';
@@ -277,10 +322,13 @@ export const App = () => {
       .map(prepareCountryLabel)
       .filter((label) => label !== undefined)
       .sort((a, b) => b.label.area - a.label.area);
+    const labelMeasureContext = document.createElement('canvas').getContext('2d');
+    if (!labelMeasureContext) throw new Error('Unable to measure map labels.');
 
     const updateNames = () => {
       names.clearLayers();
       if (!map.hasLayer(names)) return;
+      const font = getComputedStyle(mapContainer).getPropertyValue('--map-label-font');
       const size = map.getSize();
       const viewBounds = map.getBounds();
       const bounds = {
@@ -293,7 +341,8 @@ export const App = () => {
       const lastRiverPositions = new Map<string, L.Point[]>();
       const addLabel = (label: MapLabel, kind: 'country' | 'river') => {
         const point = map.latLngToContainerPoint([label.lat, label.lng]);
-        const width = Math.min(240, Math.max(30, label.name.length * (kind === 'country' ? 7 : 6)));
+        labelMeasureContext.font = `${kind === 'river' ? 'italic 11px' : '12px'} ${font}`;
+        const width = Math.max(30, labelMeasureContext.measureText(label.name).width + 6);
         const box = { left: point.x - width / 2, right: point.x + width / 2, top: point.y - 9, bottom: point.y + 9 };
         if (box.right < 0 || box.left > size.x || box.bottom < 0 || box.top > size.y) return;
         if (occupied.some((other) => box.left < other.right && box.right > other.left &&
@@ -338,6 +387,32 @@ export const App = () => {
       }),
     };
 
+    const capitalIcon = L.divIcon({
+      className: 'capital-marker',
+      html: `${matitaSvg(Circle, mapInk, 18)}<span></span>`,
+      iconSize: [18, 18],
+      iconAnchor: [9, 9],
+    });
+    const updateCapitals = () => {
+      capitalMarkers.clearLayers();
+      const visible = visibleLandmarks(
+        capitals,
+        (capital) => map.latLngToContainerPoint([capital.lat, capital.lng]),
+        map.getSize(),
+        map.getZoom(),
+        map.getMinZoom()
+      );
+      for (const capital of visible) {
+        L.marker([capital.lat, capital.lng], { icon: capitalIcon, title: capital.name, riseOnHover: true })
+          .bindTooltip(capital.name, {
+            direction: 'top',
+            offset: [0, -10],
+            permanent: map.hasLayer(names) && showDetailNames(map.getZoom()),
+            className: map.hasLayer(names) && showDetailNames(map.getZoom()) ? 'map-name-tooltip' : '',
+          })
+          .addTo(capitalMarkers);
+      }
+    };
     const updateLandmarks = () => {
       landmarkMarkers.clearLayers();
       const visible = visibleLandmarks(
@@ -348,37 +423,51 @@ export const App = () => {
         map.getMinZoom()
       );
       for (const landmark of visible) {
-        L.marker([landmark.lat, landmark.lng], {
+        const marker = L.marker([landmark.lat, landmark.lng], {
           icon: landmarkIcons[landmark.kind],
-          title: landmark.name,
+          title: landmark.kind === 'forest' ? 'Forest' : landmark.name,
           riseOnHover: true,
           zIndexOffset: 1000,
-        })
-          .bindTooltip(landmark.name, {
+        });
+        if (landmark.kind === 'mountain') {
+          marker.bindTooltip(landmark.name, {
             direction: 'top',
             offset: [0, -20],
             permanent: map.hasLayer(names) && showDetailNames(map.getZoom()),
             className: map.hasLayer(names) && showDetailNames(map.getZoom()) ? 'map-name-tooltip' : '',
-          })
-          .addTo(landmarkMarkers);
+          });
+        }
+        marker.addTo(landmarkMarkers);
       }
     };
     updateLandmarks();
     map.on('moveend', updateLandmarks);
+    updateCapitals();
+    map.on('moveend', updateCapitals);
     updateNames();
     map.on('moveend', updateNames);
+    document.fonts.addEventListener('loadingdone', updateNames);
     const onNameOverlayChange = (event: L.LayersControlEvent) => {
       if (event.layer === names || event.layer === rivers) updateNames();
-      if (event.layer === names) updateLandmarks();
+      if (event.layer === names) {
+        updateLandmarks();
+        updateCapitals();
+      }
     };
     map.on('overlayadd', onNameOverlayChange);
     map.on('overlayremove', onNameOverlayChange);
 
+    for (const [weight, opacity] of landBorderShading) {
+      L.geoJSON(worldCountries, {
+        style: { renderer: landShadeRenderer, fill: false, color: mapCoastShadow, weight, opacity },
+        interactive: false,
+      }).addTo(map);
+    }
     L.geoJSON(countryCoastline, {
       style: {
         renderer: coastlineShadowRenderer,
         fill: false,
-        color: '#2c1c0e',
+        color: mapInk,
         opacity: 0.9,
         weight: 3.2,
       },
@@ -388,7 +477,7 @@ export const App = () => {
       style: {
         renderer: coastlineRenderer,
         fill: false,
-        color: '#2c1c0e',
+        color: mapInk,
         opacity: 0.9,
         weight: 3.2,
       },
@@ -398,7 +487,7 @@ export const App = () => {
       style: {
         renderer: borderRenderer,
         fill: false,
-        color: '#2c1c0e',
+        color: mapInk,
         opacity: 0.82,
         weight: 2.4,
         dashArray: '8 6',
@@ -409,74 +498,99 @@ export const App = () => {
       coloredCountries,
       rivers,
       landmarkMarkers,
-    }, countryColors, countryCoastline, landmarkAssets);
-    const layerControl = L.control
-      .layers(undefined, {
-        'Country colors': coloredCountries,
-        Rivers: rivers,
-        Landmarks: landmarkMarkers,
-        Names: names,
-      })
-      .addTo(map);
-    const filterContainer = layerControl.getContainer();
-    if (filterContainer) {
-      const filterToggle = filterContainer.querySelector<HTMLAnchorElement>('.leaflet-control-layers-toggle');
-      if (filterToggle) {
-        filterToggle.setAttribute('aria-label', 'Map filters');
-        filterToggle.title = 'Map filters';
-        filterToggle.innerHTML = matitaSvg(Filter, '#2c1c0e');
-      }
-      const filterIcons = new Map([
-        ['Country colors', matitaSvg(Palette, '#2c1c0e')],
-        ['Rivers', matitaSvg(Waves, '#2c1c0e')],
-        ['Landmarks', `${matitaSvg(Mountain, '#2c1c0e', 18)}${matitaSvg(Tree, '#2c1c0e', 18)}`],
-        ['Names', matitaSvg(Text, '#2c1c0e')],
-      ]);
-      for (const label of filterContainer.querySelectorAll('label')) {
-        const labelText = label.textContent?.trim();
-        const icon = labelText ? filterIcons.get(labelText) : undefined;
-        if (icon) {
-          const iconContainer = document.createElement('span');
-          iconContainer.className = 'layer-filter-icon';
-          iconContainer.setAttribute('aria-hidden', 'true');
-          iconContainer.innerHTML = icon;
-          label.insertBefore(iconContainer, label.firstChild);
-        }
-      }
-      const credits = L.DomUtil.create('div', 'map-credits', filterContainer);
-      credits.innerHTML = 'Data: <a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">Natural Earth</a> (public domain); modified representative points from <a href="https://ecoregions.appspot.com/" target="_blank" rel="noopener noreferrer">RESOLVE Ecoregions 2017, Dinerstein et al.</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>).';
-    }
+      capitalMarkers,
+    }, countryColors, countryCoastline, landmarkAssets, mapColors);
+    setChallengeLogo(challenge.logoElement);
+    let disposed = false;
+    const overlayStatus = L.DomUtil.create('output', 'map-overlay-status', mapContainer);
+    overlayStatus.setAttribute('role', 'status');
+    const createOverlay = (
+      label: string,
+      load: () => Promise<{ image: HTMLImageElement; create: (map: L.Map, image: HTMLImageElement) => L.ImageOverlay }>
+    ) => {
+      const group = L.layerGroup();
+      let pending = false;
+      group.on('add', () => {
+        if (pending || group.getLayers().length) return;
+        pending = true;
+        void load().then(({ image, create }) => {
+          if (!disposed) group.addLayer(create(map, image));
+        }).catch((error: unknown) => {
+          if (disposed) return;
+          map.removeLayer(group);
+          overlayStatus.textContent = `Could not load ${label}. Toggle the filter to retry.`;
+          console.error(`Unable to load ${label}:`, error);
+        }).finally(() => { pending = false; });
+      });
+      return group;
+    };
+    const population = createOverlay('population density', async () => {
+      const renderer = await import('./population-heatmap');
+      return { image: await renderer.loadPopulationImage(), create: renderer.createPopulationMapLayer };
+    });
+    const temperature = createOverlay('temperature', async () => {
+      const renderer = await import('./temperature-heatmap');
+      return { image: await renderer.loadTemperatureImage(), create: renderer.createTemperatureMapLayer };
+    });
+    const filterControl = createMapFilters(map, {
+      colors: coloredCountries, rivers, landmarks: landmarkMarkers, capitals: capitalMarkers, names, population, temperature,
+    }).addTo(map);
+    const creditsControl = new L.Control({ position: 'bottomleft' });
+    creditsControl.onAdd = () => {
+      const credits = L.DomUtil.create('details', 'map-credits');
+      credits.innerHTML = `<summary aria-label="Map data credits">${matitaSvg(Info, 'currentColor')}</summary><div>Data: <a href="https://www.naturalearthdata.com/" target="_blank" rel="noopener noreferrer">Natural Earth</a> (public domain); modified representative points from <a href="https://ecoregions.appspot.com/" target="_blank" rel="noopener noreferrer">RESOLVE Ecoregions 2017, Dinerstein et al.</a>; modified 2020 <a href="https://data.jrc.ec.europa.eu/dataset/2ff68a52-5b5b-4a22-8f40-c41da8332cfe" target="_blank" rel="noopener noreferrer">GHS-POP, European Commission JRC</a> and <a href="https://doi.org/10.1080/17538947.2024.2390454" target="_blank" rel="noopener noreferrer">Pesaresi et al. (2024)</a> (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>); modified <a href="https://www.chelsa-climate.org/datasets/chelsa_bioclim" target="_blank" rel="noopener noreferrer">CHELSA BIO01 v2.1, 1981–2010</a> (<a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0 1.0</a>).</div>`;
+      L.DomEvent.disableClickPropagation(credits);
+      L.DomEvent.disableScrollPropagation(credits);
+      return credits;
+    };
+    creditsControl.addTo(map);
 
     const updateFeatureStyles = () => {
       lakes.setStyle(lakeStyle);
       rivers.setStyle(riverStyle);
     };
     map.on('zoomend', updateFeatureStyles);
+    setProgress(100);
+    const finish = window.setTimeout(() => setLoadingDone(true), 350);
     return () => {
-      map.off('zoomend', updateZoomLevel);
+      window.clearTimeout(finish);
+      disposed = true;
+      overlayStatus.remove();
       map.off('zoomend', updateFeatureStyles);
       map.off('moveend', updateLandmarks);
+      map.off('moveend', updateCapitals);
       map.off('moveend', updateNames);
+      document.fonts.removeEventListener('loadingdone', updateNames);
       map.off('overlayadd', onNameOverlayChange);
       map.off('overlayremove', onNameOverlayChange);
+      setChallengeLogo(null);
+      filterControl.remove();
+      creditsControl.remove();
       challenge.remove();
-      layerControl.remove();
       map.remove();
     };
-  }, []);
+  }, [assetsLoaded]);
 
   return (
     <PlopProvider surface="kraft" theme="light" paint={false} haptics={false} toaster={false}>
       <main className="fixed inset-0 h-screen w-screen">
         <div className="game-brand">
-          <WordSticker tone="mustard" size={30} tilt={-2}>Scratch Maps</WordSticker>
+          <ScratchMapsLogo />
           <Tag tone="mint" tilt={1}>Find the X</Tag>
         </div>
         <div
           ref={mapElement}
           className="world-map"
-          aria-label="Interactive world map. Click to place a location guess, or use the zoom controls and drag to explore."
+          aria-label="Interactive world map. Click to place a location guess, or zoom and drag to explore."
         />
+        {challengeLogo && createPortal(<ScratchMapsLogo />, challengeLogo)}
+        {!loadingDone && (
+          <div className="loading-screen" role="progressbar" aria-label="Generating map" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+            <ScratchMapsLogo />
+            <div className="loading-track"><div className="loading-fill" style={{ width: `${progress}%` }} /></div>
+            <p className="loading-text">Generating map… {progress}%</p>
+          </div>
+        )}
       </main>
     </PlopProvider>
   );

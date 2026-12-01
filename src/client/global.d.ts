@@ -14,3 +14,8 @@ declare module '*.svg' {
   const content: string;
   export default content;
 }
+
+declare module '*.bin.gz?url&inline' {
+  const content: string;
+  export default content;
+}

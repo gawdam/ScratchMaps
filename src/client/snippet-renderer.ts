@@ -1,7 +1,9 @@
 import L from 'leaflet';
 import type { Feature, FeatureCollection, Geometry, Position } from 'geojson';
+import capitals from './capital-data.json';
 import { nationPalette } from './country-colors';
 import { landmarks, visibleLandmarks, type Landmark, type LandmarkKind } from './landmarks';
+import { coastlineContours, landBorderShading, mapCoastShadow, mapInk, mapOceanDeep, type MapColors } from './map-style';
 import { getRiverStyle } from './river-style';
 import { worldCountries } from './world-countries';
 import { worldLakes, worldRivers } from './world-water';
@@ -9,8 +11,8 @@ import { worldLakes, worldRivers } from './world-water';
 export const snippetWidth = 280;
 export const snippetHeight = 196;
 const snippetZoom = 5;
-const imageScale = 2;
-const imageZoom = snippetZoom + 1;
+const imageScale = 4;
+const imageZoom = snippetZoom + 2;
 const tileWidth = snippetWidth;
 const tileHeight = snippetHeight;
 const imageWidth = tileWidth * imageScale;
@@ -18,7 +20,7 @@ const imageHeight = tileHeight * imageScale;
 
 export type LandmarkAssets = Record<LandmarkKind, { url: string; size: number; color: string }>;
 export type SnippetClues = { oceanPercent: number; countries: number; mountains: number; forests: number; rivers: number };
-export type SnippetRender = { images: string[]; clues: SnippetClues };
+export type SnippetRender = { background: string; colors: string; foregrounds: string[]; clues: SnippetClues };
 
 export const oceanPercentFromLandPixels = (pixels: Uint8ClampedArray): number => {
   let land = 0;
@@ -36,8 +38,13 @@ export const getSnippetBounds = (center: L.LatLng): L.LatLngBounds => {
   );
 };
 
-export const snippetVariantIndex = (colors: boolean, rivers: boolean, landmarksEnabled: boolean): number =>
-  Number(colors) + Number(rivers) * 2 + Number(landmarksEnabled) * 4;
+export const getSnippetCapitalPositions = (center: L.LatLng): { x: number; y: number }[] => {
+  const origin = L.CRS.EPSG3857.latLngToPoint(center, snippetZoom).subtract([snippetWidth / 2, snippetHeight / 2]);
+  const project = (capital: { lat: number; lng: number }) =>
+    L.CRS.EPSG3857.latLngToPoint(L.latLng(capital.lat, capital.lng), snippetZoom).subtract(origin);
+  return visibleLandmarks(capitals, project, { x: snippetWidth, y: snippetHeight }, snippetZoom, snippetZoom)
+    .map(project);
+};
 
 export const countSnippetLandmarks = (
   items: Landmark[],
@@ -152,6 +159,58 @@ const makeShape = (feature: Feature): Shape | undefined => {
 const makeShapes = (collection: FeatureCollection): Shape[] =>
   collection.features.map(makeShape).filter((shape): shape is Shape => shape !== undefined);
 
+type SurveyShapes = { countries: Shape[]; lakes: Shape[] };
+type SurveyResult = { oceanPercent: number; countries: number; antarctica: boolean };
+
+const surveyShapes = (shapes: SurveyShapes, origin: L.Point): SurveyResult => {
+  const world = 256 * 2 ** imageZoom;
+  const view = L.bounds(origin, origin.add([imageWidth, imageHeight]));
+  const land = makeCanvas(imageWidth, imageHeight, true);
+  const countryMask = makeCanvas(imageWidth, imageHeight, true);
+  const names = new Set<string>();
+  const offsets = [-world, 0, world];
+  for (const shape of shapes.countries) {
+    for (const offset of offsets) {
+      const { min, max } = shape.bounds;
+      if (!min || !max || !L.bounds(min.add([offset, 0]), max.add([offset, 0])).intersects(view)) continue;
+      countryMask.context.clearRect(0, 0, imageWidth, imageHeight);
+      countryMask.context.setTransform(1, 0, 0, 1, offset - origin.x, -origin.y);
+      countryMask.context.fill(shape.path, 'evenodd');
+      countryMask.context.resetTransform();
+      const pixels = countryMask.context.getImageData(0, 0, imageWidth, imageHeight).data;
+      if (!pixels.some((value, index) => index % 4 === 3 && value > 0)) continue;
+      const name = shape.feature.properties?.name;
+      if (typeof name !== 'string' || name.length === 0) throw new Error('A country in the snippet has no name.');
+      names.add(name);
+      land.context.setTransform(1, 0, 0, 1, offset - origin.x, -origin.y);
+      land.context.fill(shape.path, 'evenodd');
+    }
+  }
+  for (const shape of shapes.lakes) {
+    for (const offset of offsets) {
+      const { min, max } = shape.bounds;
+      if (!min || !max || !L.bounds(min.add([offset, 0]), max.add([offset, 0])).intersects(view)) continue;
+      land.context.setTransform(1, 0, 0, 1, offset - origin.x, -origin.y);
+      land.context.fill(shape.path, 'evenodd');
+    }
+  }
+  return {
+    oceanPercent: oceanPercentFromLandPixels(land.context.getImageData(0, 0, imageWidth, imageHeight).data),
+    countries: names.size,
+    antarctica: names.has('Antarctica'),
+  };
+};
+
+export const createLandSurveyor = () => {
+  let shapes: SurveyShapes | undefined;
+  return (center: L.LatLng): SurveyResult => {
+    shapes ??= { countries: makeShapes(worldCountries), lakes: makeShapes(worldLakes) };
+    const wrapped = L.latLng(center.lat, ((center.lng + 180) % 360 + 360) % 360 - 180);
+    const origin = L.CRS.EPSG3857.latLngToPoint(wrapped, imageZoom).subtract([imageWidth / 2, imageHeight / 2]);
+    return surveyShapes(shapes, origin);
+  };
+};
+
 const loadIcon = async (asset: LandmarkAssets[LandmarkKind]): Promise<HTMLCanvasElement> => {
   const image = new Image();
   image.src = asset.url;
@@ -171,7 +230,8 @@ export const createSnippetRenderer = (
   countryColors: Map<Feature, number>,
   coastline: FeatureCollection,
   assets: LandmarkAssets,
-  minZoom: number
+  minZoom: number,
+  mapColors: MapColors
 ) => {
   let shapes: { countries: Shape[]; lakes: Shape[]; rivers: Shape[]; coastline: Shape[] } | undefined;
   let iconPromise: Promise<Record<LandmarkKind, HTMLCanvasElement>> | undefined;
@@ -198,39 +258,12 @@ export const createSnippetRenderer = (
     const origin = L.CRS.EPSG3857.latLngToPoint(center, imageZoom).subtract([imageWidth / 2, imageHeight / 2]);
     const worldWidth = 256 * 2 ** imageZoom;
     if (origin.x < 0 || origin.x + imageWidth > worldWidth) return undefined;
-    const view = L.bounds(origin.subtract([32, 32]), origin.add([imageWidth + 32, imageHeight + 32]));
+    const padding = 32 * imageScale;
+    const view = L.bounds(origin.subtract([padding, padding]), origin.add([imageWidth + padding, imageHeight + padding]));
     const visible = (items: Shape[]) => items.filter((shape) => shape.bounds.intersects(view));
-    const land = makeCanvas(imageWidth, imageHeight, true);
-    const countryMask = makeCanvas(imageWidth, imageHeight, true);
-    land.context.translate(-origin.x, -origin.y);
-    countryMask.context.translate(-origin.x, -origin.y);
-    const countryNames = new Set<string>();
     const countryShapes = visible(shapes.countries);
-    for (const shape of countryShapes) {
-      countryMask.context.clearRect(origin.x, origin.y, imageWidth, imageHeight);
-      countryMask.context.fill(shape.path, 'evenodd');
-      const pixels = countryMask.context.getImageData(0, 0, imageWidth, imageHeight).data;
-      let intersects = false;
-      for (let index = 3; index < pixels.length; index += 4) {
-        if ((pixels[index] ?? 0) > 0) {
-          intersects = true;
-          break;
-        }
-      }
-      if (!intersects) continue;
-      const name = shape.feature.properties?.name;
-      if (name === 'Antarctica') return undefined;
-      if (typeof name !== 'string' || name.length === 0) {
-        throw new Error('A country in the snippet has no name.');
-      }
-      countryNames.add(name);
-      land.context.fill(shape.path, 'evenodd');
-    }
-    for (const shape of visible(shapes.lakes)) {
-      land.context.fill(shape.path, 'evenodd');
-    }
-    const oceanPercent = oceanPercentFromLandPixels(land.context.getImageData(0, 0, imageWidth, imageHeight).data);
-    if (oceanPercent >= 100 || countryNames.size === 0) return undefined;
+    const survey = surveyShapes(shapes, origin);
+    if (survey.antarctica || survey.oceanPercent >= 100 || survey.countries === 0) return undefined;
     const projectLandmark = (point: { lat: number; lng: number }) => {
       const projected = L.CRS.EPSG3857.latLngToPoint(L.latLng(point.lat, point.lng), imageZoom);
       return { x: (projected.x - origin.x) / imageScale, y: (projected.y - origin.y) / imageScale };
@@ -239,14 +272,14 @@ export const createSnippetRenderer = (
     const riverShapes = visible(shapes.rivers);
     const snippetBounds = L.bounds(origin, origin.add([imageWidth, imageHeight]));
     const clues = {
-      oceanPercent,
-      countries: countryNames.size,
+      oceanPercent: survey.oceanPercent,
+      countries: survey.countries,
       ...countSnippetLandmarks(shownLandmarks, projectLandmark),
       rivers: riverShapes.filter((shape) => riverIntersectsBounds(shape.feature, snippetBounds)).length,
     };
 
     const base = makeCanvas();
-    base.context.fillStyle = '#928D79';
+    base.context.fillStyle = mapColors.ocean;
     base.context.fillRect(0, 0, imageWidth, imageHeight);
     base.context.save();
     base.context.translate(imageWidth / 2, imageHeight / 2);
@@ -259,17 +292,29 @@ export const createSnippetRenderer = (
     base.context.restore();
     base.context.translate(-origin.x, -origin.y);
     const coast = visible(shapes.coastline);
-    base.context.strokeStyle = '#3b2314';
-    base.context.filter = 'blur(10px)';
+    base.context.strokeStyle = mapCoastShadow;
+    base.context.filter = `blur(${5 * imageScale}px)`;
     base.context.globalAlpha = 0.08;
-    base.context.lineWidth = 62.4;
+    base.context.lineWidth = 31.2 * imageScale;
     for (const shape of coast) base.context.stroke(shape.path);
-    base.context.filter = 'blur(6px)';
+    base.context.filter = `blur(${3 * imageScale}px)`;
     base.context.globalAlpha = 0.16;
-    base.context.lineWidth = 34.4;
+    base.context.lineWidth = 17.2 * imageScale;
     for (const shape of coast) base.context.stroke(shape.path);
     base.context.filter = 'none';
     base.context.globalAlpha = 1;
+    base.context.lineCap = 'round';
+    base.context.lineJoin = 'round';
+    for (const width of coastlineContours) {
+      base.context.strokeStyle = mapOceanDeep;
+      base.context.globalAlpha = 0.75;
+      base.context.lineWidth = (width + 1.5) * imageScale;
+      for (const shape of coast) base.context.stroke(shape.path);
+      base.context.strokeStyle = mapColors.ocean;
+      base.context.globalAlpha = 1;
+      base.context.lineWidth = width * imageScale;
+      for (const shape of coast) base.context.stroke(shape.path);
+    }
     const color = makeCanvas();
     color.context.translate(-origin.x, -origin.y);
     const water = makeCanvas();
@@ -278,13 +323,15 @@ export const createSnippetRenderer = (
     river.context.translate(-origin.x, -origin.y);
     const edges = makeCanvas();
     edges.context.translate(-origin.x, -origin.y);
+    const shading = makeCanvas();
+    shading.context.translate(-origin.x, -origin.y);
     const landmark = makeCanvas();
 
-    const grain = makeCanvas(64, 64);
-    grain.context.fillStyle = '#e4c27e';
-    grain.context.fillRect(0, 0, 64, 64);
+    const grain = makeCanvas(32 * imageScale, 32 * imageScale);
+    grain.context.fillStyle = mapColors.land;
+    grain.context.fillRect(0, 0, grain.canvas.width, grain.canvas.height);
     grain.context.scale(imageScale, imageScale);
-    grain.context.strokeStyle = '#754b27';
+    grain.context.strokeStyle = mapCoastShadow;
     grain.context.lineWidth = 0.7;
     const grainPaths: [string, number][] = [
       ['M2 7 C8 5 10 9 16 7 S24 5 30 8', 0.14],
@@ -298,7 +345,6 @@ export const createSnippetRenderer = (
     const pattern = base.context.createPattern(grain.canvas, 'repeat');
     if (!pattern) throw new Error('Unable to create the snippet parchment texture.');
     base.context.fillStyle = pattern;
-    color.context.globalAlpha = 0.68;
     for (const shape of countryShapes) {
       base.context.fill(shape.path, 'evenodd');
       const index = countryColors.get(shape.feature) ?? 0;
@@ -306,8 +352,16 @@ export const createSnippetRenderer = (
       color.context.fill(shape.path, 'evenodd');
     }
 
-    water.context.fillStyle = '#928D79';
-    water.context.strokeStyle = '#5a3d22';
+    shading.context.strokeStyle = mapCoastShadow;
+    shading.context.filter = `blur(${1.5 * imageScale}px)`;
+    for (const [width, opacity] of landBorderShading) {
+      shading.context.globalAlpha = opacity;
+      shading.context.lineWidth = width * imageScale;
+      for (const shape of countryShapes) shading.context.stroke(shape.path);
+    }
+
+    water.context.fillStyle = mapColors.ocean;
+    water.context.strokeStyle = mapCoastShadow;
     water.context.lineWidth = 0.45 * imageScale;
     for (const shape of visible(shapes.lakes)) {
       if ((shape.feature.properties?.min_zoom ?? 0) > snippetZoom) continue;
@@ -325,8 +379,10 @@ export const createSnippetRenderer = (
     river.context.lineJoin = 'round';
     for (const shape of riverShapes) river.context.stroke(shape.path);
 
-    edges.context.strokeStyle = '#2c1c0e';
+    edges.context.strokeStyle = mapInk;
     edges.context.globalAlpha = 0.82;
+    edges.context.lineCap = 'round';
+    edges.context.lineJoin = 'round';
     edges.context.lineWidth = 2.4 * imageScale;
     edges.context.setLineDash([8 * imageScale, 6 * imageScale]);
     for (const shape of visible(shapes.countries)) edges.context.stroke(shape.path);
@@ -342,30 +398,20 @@ export const createSnippetRenderer = (
       landmark.context.drawImage(icon, point.x * imageScale - size / 2, point.y * imageScale - size / 2, size, size);
     }
 
-    const variants: string[] = [];
-    for (let index = 0; index < 8; index += 1) {
-      const output = makeCanvas();
-      for (let row = 0; row < imageScale; row += 1) {
-        for (let column = 0; column < imageScale; column += 1) {
-          const x = column * tileWidth;
-          const y = row * tileHeight;
-          const tile = makeCanvas(tileWidth, tileHeight);
-          const layers = [
-            base.canvas,
-            ...(index & 1 ? [color.canvas] : []),
-            water.canvas,
-            ...(index & 2 ? [river.canvas] : []),
-            ...(index & 4 ? [landmark.canvas] : []),
-            edges.canvas,
-          ];
-          for (const layer of layers) {
-            tile.context.drawImage(layer, x, y, tileWidth, tileHeight, 0, 0, tileWidth, tileHeight);
-          }
-          output.context.drawImage(tile.canvas, x, y);
-        }
+    const background = base.canvas.toDataURL('image/png');
+    const colors = color.canvas.toDataURL('image/png');
+    const output = makeCanvas();
+    const foregrounds: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      output.context.clearRect(0, 0, imageWidth, imageHeight);
+      const layers = [shading.canvas, water.canvas, ...(index & 1 ? [river.canvas] : []),
+        ...(index & 2 ? [landmark.canvas] : []), edges.canvas];
+      for (const layer of layers) {
+        output.context.globalAlpha = 1;
+        output.context.drawImage(layer, 0, 0);
       }
-      variants.push(output.canvas.toDataURL('image/png'));
+      foregrounds.push(output.canvas.toDataURL('image/png'));
     }
-    return { images: variants, clues };
+    return { background, colors, foregrounds, clues };
   };
 };

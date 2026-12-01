@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import L from 'leaflet';
-import { countSnippetLandmarks, getSnippetBounds, oceanPercentFromLandPixels, riverIntersectsBounds, snippetHeight, snippetVariantIndex, snippetWidth } from './snippet-renderer';
+import { countSnippetLandmarks, getSnippetBounds, getSnippetCapitalPositions, oceanPercentFromLandPixels, riverIntersectsBounds, snippetHeight, snippetWidth } from './snippet-renderer';
 
 describe('snippet footprint', () => {
   it('covers the same geographic area at every map zoom', () => {
@@ -19,16 +19,12 @@ describe('snippet footprint', () => {
     expect(dimensions(4).y).toBeCloseTo(snippetHeight / 2);
   });
 
-  it('selects a distinct image for every filter combination', () => {
-    const indices = new Set<number>();
-    for (const colors of [false, true]) {
-      for (const rivers of [false, true]) {
-        for (const landmarks of [false, true]) {
-          indices.add(snippetVariantIndex(colors, rivers, landmarks));
-        }
-      }
-    }
-    expect([...indices].sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  it('projects nearby capitals into the snippet without exposing their names', () => {
+    const positions = getSnippetCapitalPositions(L.latLng(51.501941, -0.118668));
+    expect(positions.some((point) => Math.abs(point.x - snippetWidth / 2) < 0.01 && Math.abs(point.y - snippetHeight / 2) < 0.01)).toBe(true);
+    expect(positions.every((point) => point.x >= -21 && point.x <= snippetWidth + 21
+      && point.y >= -21 && point.y <= snippetHeight + 21)).toBe(true);
+    expect(positions.every((point) => !('name' in point))).toBe(true);
   });
 
   it('calculates the ocean fraction from the land mask, including partially covered pixels', () => {
@@ -39,7 +35,7 @@ describe('snippet footprint', () => {
   });
 
   it('counts river geometry crossing the snippet, not just overlapping bounding boxes', () => {
-    const project = (lat: number, lng: number) => L.CRS.EPSG3857.latLngToPoint(L.latLng(lat, lng), 6);
+    const project = (lat: number, lng: number) => L.CRS.EPSG3857.latLngToPoint(L.latLng(lat, lng), 7);
     const bounds = L.bounds(project(1, -1), project(-1, 1));
     const line = (coordinates: number[][]) => ({
       type: 'Feature' as const,

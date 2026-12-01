@@ -1,16 +1,57 @@
 import L from 'leaflet';
-import { Check, Eye, Flag, Info, Lightbulb, MapPin, Mountain, RefreshCw, Tree, Waves, X } from '@matita/icons';
+import { Check, Circle, Eye, Flag, Info, Lightbulb, MapPin, Mountain, Palette, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
 import type { Feature, FeatureCollection, LineString } from 'geojson';
 import { createLocationPicker } from './challenge-location';
 import { remainingCoverFraction, scoreGuess, scratchMultiplier } from './challenge-score';
 import { matitaSvg } from './icon-svg';
-import { createSnippetRenderer, getSnippetBounds, snippetVariantIndex, type LandmarkAssets } from './snippet-renderer';
+import { foilBase, foilStripe, mapInk, markerColor, type MapColors } from './map-style';
+import { createScratchSound } from './scratch-sound';
+import { createLandSurveyor, createSnippetRenderer, getSnippetBounds, getSnippetCapitalPositions, snippetHeight, snippetWidth, type LandmarkAssets, type SnippetClues } from './snippet-renderer';
+import type { PopulationBracket } from './population-count';
 import { worldCountries } from './world-countries';
 
 type ChallengeLayers = {
   coloredCountries: L.Layer;
   rivers: L.Layer;
   landmarkMarkers: L.Layer;
+  capitalMarkers: L.Layer;
+};
+type HintKind = 'colors' | 'temperature';
+type OverlayHintKind = Exclude<HintKind, 'colors'>;
+type OverlayState = { canvas: HTMLCanvasElement; pending: boolean; visible: boolean };
+type OverlayRenderer = {
+  load: () => Promise<HTMLImageElement>;
+  draw: (image: HTMLImageElement, canvas: HTMLCanvasElement, center: L.LatLng) => void;
+};
+const hintKinds: HintKind[] = ['temperature', 'colors'];
+const overlayKinds: OverlayHintKind[] = ['temperature'];
+const hintCosts: Record<HintKind, number> = { colors: 500, temperature: 500 };
+const overlayLoaders: Record<OverlayHintKind, () => Promise<OverlayRenderer>> = {
+  temperature: async () => {
+    const renderer = await import('./temperature-heatmap');
+    return { load: renderer.loadTemperatureImage, draw: renderer.drawTemperatureSnippet };
+  },
+};
+
+export const createGuessFootprint = (bounds: L.LatLngBounds): L.SVGOverlay => {
+  const namespace = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(namespace, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${snippetWidth} ${snippetHeight}`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.overflow = 'visible';
+  const rect = document.createElementNS(namespace, 'rect');
+  rect.setAttribute('width', String(snippetWidth));
+  rect.setAttribute('height', String(snippetHeight));
+  rect.setAttribute('rx', '18');
+  rect.setAttribute('fill', '#000');
+  rect.setAttribute('fill-opacity', '0.1');
+  rect.setAttribute('stroke', markerColor);
+  rect.setAttribute('stroke-width', '2');
+  rect.setAttribute('stroke-dasharray', '2 4');
+  rect.setAttribute('vector-effect', 'non-scaling-stroke');
+  svg.append(rect);
+  return L.svgOverlay(svg, bounds, { pane: 'challenge-guess', interactive: false });
 };
 
 export const addLocationChallenge = (
@@ -18,10 +59,12 @@ export const addLocationChallenge = (
   layers: ChallengeLayers,
   countryColors: Map<Feature, number>,
   coastline: FeatureCollection<LineString>,
-  assets: LandmarkAssets
+  assets: LandmarkAssets,
+  mapColors: MapColors
 ) => {
   const pickLocation = createLocationPicker(worldCountries);
-  const renderSnippets = createSnippetRenderer(countryColors, coastline, assets, map.getMinZoom());
+  const renderSnippets = createSnippetRenderer(countryColors, coastline, assets, map.getMinZoom(), mapColors);
+  const surveyLocation = createLandSurveyor();
   const enabled = L.layerGroup();
   const control = new L.Control({ position: 'bottomright' });
   let target: L.LatLng | undefined;
@@ -30,54 +73,78 @@ export const addLocationChallenge = (
   let destroyed = false;
   let generation = 0;
   let renderController: AbortController | undefined;
-  let images: string[] = [];
+  let background = '';
+  let colorImage = '';
+  let foregrounds: string[] = [];
+  let colorsVisible = false;
+  let snippetClues: SnippetClues | undefined;
+  let snippetPopulation: PopulationBracket | undefined;
+  let guessSurvey: { oceanPercent: number; countries: number; population?: PopulationBracket; element: HTMLElement } | undefined;
+  let guessGeneration = 0;
+  const activeHints = new Set<HintKind>();
   const answerLayers = L.layerGroup().addTo(map);
 
   const container = L.DomUtil.create('section', 'location-challenge');
   container.setAttribute('aria-label', 'Location challenge');
-  const riverIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M7 2c-5 5 5 6 0 11s5 5 1 9M15 2c-5 5 5 6 0 11s5 5 1 9"/></svg>';
   container.innerHTML = `
     <div class="challenge-preview">
       <button class="challenge-preview-button" type="button" aria-label="Map snippet. Drag to scratch the cover, or click to enlarge.">
-        <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" /><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, '#d21f2b', 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
+        <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" /><canvas class="challenge-temperature-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><img class="challenge-preview-colors" alt="" hidden /><img class="challenge-preview-foreground" alt="" /><span class="challenge-capitals" aria-hidden="true"></span><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, markerColor, 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
       </button>
     </div>
     <dialog class="challenge-dialog" aria-label="Map snippet">
+      <button class="challenge-close" type="button" aria-label="Close" title="Close">${matitaSvg(X, 'currentColor')}</button>
+      <div class="challenge-dialog-body">
+      <div class="challenge-brand" aria-hidden="true"></div>
       <h2 class="challenge-progress-title">Scratch to reveal!</h2>
       <div class="challenge-progress" role="progressbar" aria-label="Scratch cover remaining" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-valuetext="100% cover remaining; 2.00x multiplier">
         <span class="challenge-progress-fill"></span><span class="challenge-multiplier">2.00x</span>
       </div>
-      <div class="challenge-dialog-clues" hidden>
-        <span class="challenge-hint-badge" aria-hidden="true">${matitaSvg(Lightbulb, '#2c1c0e')}</span>
-        <span class="challenge-clue challenge-ocean-clue" role="img"><span aria-hidden="true">${matitaSvg(Waves, '#2c1c0e')}</span><span class="challenge-ocean"></span></span>
-        <span class="challenge-clue challenge-countries-clue" role="img"><span aria-hidden="true">${matitaSvg(Flag, '#2c1c0e')}</span><span class="challenge-countries"></span></span>
-        <span class="challenge-clue challenge-mountains-clue" role="img"><span aria-hidden="true">${matitaSvg(Mountain, '#2c1c0e')}</span><span class="challenge-mountains"></span></span>
-        <span class="challenge-clue challenge-forests-clue" role="img"><span aria-hidden="true">${matitaSvg(Tree, '#2c1c0e')}</span><span class="challenge-forests"></span></span>
-        <span class="challenge-clue challenge-rivers-clue" role="img"><span aria-hidden="true">${riverIcon}</span><span class="challenge-rivers"></span></span>
-        <details class="challenge-hint-info">
-          <summary aria-label="Explain hints">${matitaSvg(Info, '#2c1c0e')}</summary>
-          <div class="challenge-hint-explanation">
-            <p>Waves: approximate ocean percentage (lakes count as land).</p>
-            <p>Flag: countries touching the snippet.</p>
-            <p>Mountain and tree: mapped landmark centers inside the snippet.</p>
-            <p>River: mapped river features crossing the snippet; these may be sections rather than distinct rivers.</p>
-            <p>Hints count map features even when their layers are hidden.</p>
+      <div class="challenge-scratch-layout">
+        <div class="challenge-scratch-controls">
+      <div class="challenge-dialog-clues" role="group" aria-label="Land survey area" hidden>
+        <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(MapPin, 'currentColor')}</span>
+        <span class="challenge-clue challenge-ocean-clue" role="img"><span aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span><span class="challenge-ocean"></span></span>
+        <span class="challenge-clue challenge-countries-clue" role="img"><span aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span><span class="challenge-countries"></span></span>
+        <span class="challenge-clue challenge-population-clue" role="img" aria-label="Population density: loading"><span aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span><span class="challenge-population">…</span></span>
+        <details class="challenge-survey-info" name="challenge-information">
+          <summary aria-label="Land survey information">${matitaSvg(Info, 'currentColor')}</summary>
+          <div class="challenge-survey-explanation">
+            <p>The snippet shown below has the following description:</p>
+            <p><span class="challenge-survey-water-icon" aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span> Ocean cover: <span class="challenge-survey-ocean"></span></p>
+            <p><span class="challenge-survey-flag-icon" aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span> Number of countries: <span class="challenge-survey-countries"></span></p>
+            <p><span class="challenge-survey-population-icon" aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span> Population density (2020): <span class="challenge-survey-population">Loading</span></p>
+            <p>People per km²: almost none &lt;1, low 1–9, medium 10–99, high 100+.</p>
+            <p><span aria-hidden="true">${matitaSvg(Mountain, 'currentColor')}</span> Number of mountains: <span class="challenge-mountains"></span></p>
+            <p><span aria-hidden="true">${matitaSvg(Tree, 'currentColor')}</span> Number of forests: <span class="challenge-forests"></span></p>
           </div>
         </details>
       </div>
-      <div class="challenge-scratch-controls">
-        <div class="challenge-large-frame"></div>
-        <fieldset class="challenge-eraser" aria-label="Eraser size">
-          <label><input type="radio" name="eraser-size" value="18" aria-label="Small" /><span class="challenge-eraser-circle challenge-eraser-small"></span></label>
-          <label><input type="radio" name="eraser-size" value="36" aria-label="Medium" checked /><span class="challenge-eraser-circle challenge-eraser-medium"></span></label>
-          <label><input type="radio" name="eraser-size" value="64" aria-label="Large" /><span class="challenge-eraser-circle challenge-eraser-large"></span></label>
-          <label><input type="radio" name="eraser-size" value="96" aria-label="Extra large" /><span class="challenge-eraser-circle challenge-eraser-extra-large"></span></label>
-        </fieldset>
+          <div class="challenge-large-frame"></div>
+          <fieldset class="challenge-eraser" aria-label="Eraser size">
+            <label><input type="radio" name="eraser-size" value="18" aria-label="Small" /><span class="challenge-eraser-circle"><span class="challenge-eraser-dot challenge-eraser-small"></span></span></label>
+            <label><input type="radio" name="eraser-size" value="36" aria-label="Medium" checked /><span class="challenge-eraser-circle"><span class="challenge-eraser-dot challenge-eraser-medium"></span></span></label>
+            <label><input type="radio" name="eraser-size" value="64" aria-label="Large" /><span class="challenge-eraser-circle"><span class="challenge-eraser-dot challenge-eraser-large"></span></span></label>
+            <label><input type="radio" name="eraser-size" value="96" aria-label="Extra large" /><span class="challenge-eraser-circle"><span class="challenge-eraser-dot challenge-eraser-extra-large"></span></span></label>
+          </fieldset>
+        </div>
+        <aside class="challenge-hints" aria-label="Hints">
+          <span class="challenge-hints-bulb" aria-hidden="true">${matitaSvg(Lightbulb, 'currentColor')}</span>
+          <details class="challenge-hint" data-hint="temperature" name="challenge-information">
+            <summary aria-label="Temperature hint"><span aria-hidden="true">${matitaSvg(Thermometer, 'currentColor')}</span></summary>
+            <div class="challenge-hint-description">Show estimated annual average land temperature for 1981–2010 in revealed areas of the snippet. Blue and purple are cold; yellow and red are warm. Cost: 500 base points once per round. Drag the icon onto the snippet or use the button, then press the icon to show or hide it.<button type="button">Use hint</button></div>
+          </details>
+          <details class="challenge-hint" data-hint="colors" name="challenge-information">
+            <summary aria-label="Country colors hint"><span aria-hidden="true">${matitaSvg(Palette, 'currentColor')}</span></summary>
+            <div class="challenge-hint-description">Show country colors in revealed areas of the snippet. Cost: 500 base points once per round. Drag the icon onto the snippet or use the button, then press the icon to show or hide it.<button type="button">Use hint</button></div>
+          </details>
+        </aside>
       </div>
+      <output class="challenge-hint-status" role="status" aria-live="polite"></output>
       <div class="challenge-actions">
-        <button class="challenge-reveal-dialog" type="button" aria-label="Reveal map">${matitaSvg(Eye, '#2c1c0e')}<span>Reveal map</span></button>
-        <button class="challenge-new" type="button" aria-label="New snippet"></button>
-        <button class="challenge-close" type="button" aria-label="Close"></button>
+        <button class="challenge-reveal-dialog" type="button" aria-label="Reveal map" title="Reveal map">${matitaSvg(Eye, 'currentColor')}</button>
+        <button class="challenge-new" type="button" aria-label="New snippet" title="New snippet">${matitaSvg(RefreshCw, 'currentColor')}</button>
+      </div>
       </div>
     </dialog>
   `;
@@ -92,23 +159,35 @@ export const addLocationChallenge = (
   const progressFill = getElement('.challenge-progress-fill', HTMLSpanElement);
   const multiplierLabel = getElement('.challenge-multiplier', HTMLSpanElement);
   const previewImage = getElement('.challenge-preview-image', HTMLImageElement);
+  const colorsImage = getElement('.challenge-preview-colors', HTMLImageElement);
+  const foregroundImage = getElement('.challenge-preview-foreground', HTMLImageElement);
+  const snippetCapitals = getElement('.challenge-capitals', HTMLSpanElement);
   const dialogClues = getElement('.challenge-dialog-clues', HTMLDivElement);
   const oceanClueLabel = getElement('.challenge-ocean-clue', HTMLSpanElement);
   const countriesClueLabel = getElement('.challenge-countries-clue', HTMLSpanElement);
+  const populationClueLabel = getElement('.challenge-population-clue', HTMLSpanElement);
   const oceanClue = getElement('.challenge-ocean', HTMLSpanElement);
   const countriesClue = getElement('.challenge-countries', HTMLSpanElement);
-  const mountainsClueLabel = getElement('.challenge-mountains-clue', HTMLSpanElement);
-  const forestsClueLabel = getElement('.challenge-forests-clue', HTMLSpanElement);
-  const riversClueLabel = getElement('.challenge-rivers-clue', HTMLSpanElement);
+  const populationClue = getElement('.challenge-population', HTMLSpanElement);
+  const surveyOcean = getElement('.challenge-survey-ocean', HTMLSpanElement);
+  const surveyCountries = getElement('.challenge-survey-countries', HTMLSpanElement);
+  const surveyPopulation = getElement('.challenge-survey-population', HTMLSpanElement);
   const mountainsClue = getElement('.challenge-mountains', HTMLSpanElement);
   const forestsClue = getElement('.challenge-forests', HTMLSpanElement);
-  const riversClue = getElement('.challenge-rivers', HTMLSpanElement);
   const scratchCover = getElement('.challenge-scratch-cover', HTMLCanvasElement);
+  const overlays: Record<OverlayHintKind, OverlayState> = {
+    temperature: { canvas: getElement('.challenge-temperature-overlay', HTMLCanvasElement), pending: false, visible: false },
+  };
+  const hintStatus = getElement('.challenge-hint-status', HTMLOutputElement);
   const brushCursor = getElement('.challenge-brush-cursor', HTMLSpanElement);
   const eraserControl = getElement('.challenge-eraser', HTMLFieldSetElement);
   const scratchContext = scratchCover.getContext('2d', { willReadFrequently: true });
   if (!scratchContext) throw new Error('Canvas rendering is unavailable for the scratch cover.');
+  const scratchAudio = new Audio(new URL('../../sounds/paper-scratch-2.mp3', import.meta.url).href);
+  scratchAudio.preload = 'auto';
+  const scratchSound = createScratchSound(scratchAudio);
   const dialog = getElement('.challenge-dialog', HTMLDialogElement);
+  const logoElement = getElement('.challenge-brand', HTMLDivElement);
   const largeFrame = getElement('.challenge-large-frame', HTMLDivElement);
   const newButton = getElement('.challenge-new', HTMLButtonElement);
   const closeButton = getElement('.challenge-close', HTMLButtonElement);
@@ -117,7 +196,7 @@ export const addLocationChallenge = (
   submitContainer.innerHTML = `
     <output class="challenge-result" role="status" aria-live="polite" hidden></output>
     <button class="challenge-submit-button" type="button" hidden>
-      ${matitaSvg(Check, '#a52c2c')}
+      ${matitaSvg(Check, 'currentColor')}
       Submit guess
     </button>
   `;
@@ -153,13 +232,14 @@ export const addLocationChallenge = (
     }
   };
   const resetCover = () => {
+    scratchSound.stop();
     if (progressFrame !== undefined) cancelAnimationFrame(progressFrame);
     progressFrame = undefined;
     scratchCover.hidden = false;
     scratchContext.globalCompositeOperation = 'source-over';
-    scratchContext.fillStyle = '#f59a90';
+    scratchContext.fillStyle = foilBase;
     scratchContext.fillRect(0, 0, scratchCover.width, scratchCover.height);
-    scratchContext.fillStyle = '#e45d53';
+    scratchContext.fillStyle = foilStripe;
     const stripeWidth = 30;
     for (let x = 0; x < scratchCover.width + scratchCover.height; x += stripeWidth * 2) {
       scratchContext.beginPath();
@@ -172,7 +252,7 @@ export const addLocationChallenge = (
     }
     scratchContext.globalCompositeOperation = 'destination-out';
     scratchContext.beginPath();
-    scratchContext.arc(scratchCover.width / 2, scratchCover.height / 2, 48, 0, Math.PI * 2);
+    scratchContext.arc(scratchCover.width / 2, scratchCover.height / 2, 32, 0, Math.PI * 2);
     scratchContext.fill();
     initialCoverFraction = remainingCoverFraction(
       scratchContext.getImageData(0, 0, scratchCover.width, scratchCover.height).data
@@ -183,6 +263,7 @@ export const addLocationChallenge = (
     setRemaining(1);
   };
   const revealMap = () => {
+    scratchSound.stop();
     scratchCover.hidden = true;
     brushCursor.hidden = true;
     eraserControl.hidden = true;
@@ -231,6 +312,7 @@ export const addLocationChallenge = (
     const point = scratchPoint(event);
     if (!scratched && Math.hypot(point.x - scratchStart.x, point.y - scratchStart.y) < 4) return;
     scratched = true;
+    scratchSound.scratch();
     scratchContext.globalCompositeOperation = 'destination-out';
     scratchContext.lineWidth = eraserSize;
     scratchContext.lineCap = 'round';
@@ -248,13 +330,22 @@ export const addLocationChallenge = (
     if (scratchStart?.pointerId === event.pointerId) {
       if (scratched) updateProgress();
       scratchStart = undefined;
+      scratchSound.stop();
     }
   });
-  scratchCover.addEventListener('pointercancel', () => {
-    if (scratchStart && scratched) updateProgress();
+  scratchCover.addEventListener('pointercancel', (event) => {
+    if (scratchStart?.pointerId !== event.pointerId) return;
+    if (scratched) updateProgress();
     scratchStart = undefined;
     scratched = false;
     brushCursor.hidden = true;
+    scratchSound.stop();
+  });
+  scratchCover.addEventListener('lostpointercapture', (event) => {
+    if (scratchStart?.pointerId !== event.pointerId) return;
+    if (scratched) updateProgress();
+    scratchStart = undefined;
+    scratchSound.stop();
   });
   scratchCover.addEventListener('click', (event) => {
     if (scratched) {
@@ -264,14 +355,168 @@ export const addLocationChallenge = (
     }
   });
   const updatePreview = () => {
-    const index = snippetVariantIndex(
-      map.hasLayer(layers.coloredCountries),
-      map.hasLayer(layers.rivers),
-      map.hasLayer(layers.landmarkMarkers)
-    );
-    const image = images[index];
-    if (image) previewImage.src = image;
+    snippetCapitals.hidden = !map.hasLayer(layers.capitalMarkers);
+    const foreground = foregrounds[Number(map.hasLayer(layers.rivers)) + 2 * Number(map.hasLayer(layers.landmarkMarkers))];
+    if (background) previewImage.src = background;
+    if (colorImage) colorsImage.src = colorImage;
+    colorsImage.hidden = !activeHints.has('colors') || !colorsVisible;
+    if (foreground) foregroundImage.src = foreground;
   };
+  const updateGuessSurvey = () => {
+    if (!guessSurvey || !snippetClues) return;
+    const values = [
+      { selector: '.challenge-ocean-clue', value: `${Math.round(guessSurvey.oceanPercent)}%`, matches: Math.round(guessSurvey.oceanPercent) === Math.round(snippetClues.oceanPercent) },
+      { selector: '.challenge-countries-clue', value: String(guessSurvey.countries), matches: guessSurvey.countries === snippetClues.countries },
+      { selector: '.challenge-population-clue', value: guessSurvey.population ?? '…', matches: guessSurvey.population !== undefined && guessSurvey.population === snippetPopulation },
+    ];
+    for (const { selector, value, matches } of values) {
+      const clue = guessSurvey.element.querySelector(selector);
+      const text = clue?.lastElementChild;
+      if (!clue || !text) throw new Error('Missing guess survey clue.');
+      text.textContent = value;
+      clue.classList.toggle('is-match', matches);
+    }
+  };
+  const hintNames: Record<HintKind, string> = {
+    colors: 'Country colors',
+    temperature: 'Temperature',
+  };
+  const updateHintControls = () => {
+    for (const kind of hintKinds) {
+      const details = getElement(`.challenge-hint[data-hint="${kind}"]`, HTMLDetailsElement);
+      const button = details.querySelector('button');
+      const summary = details.querySelector('summary');
+      if (!(button instanceof HTMLButtonElement) || !(summary instanceof HTMLElement)) throw new Error(`Missing ${kind} hint controls.`);
+      const purchased = activeHints.has(kind);
+      const overlay = kind === 'colors' ? undefined : overlays[kind];
+      const visible = overlay ? overlay.visible : colorsVisible;
+      details.classList.toggle('is-active', visible);
+      button.disabled = !target || (submitted && !purchased) || Boolean(overlay?.pending);
+      button.textContent = overlay?.pending ? 'Loading...'
+        : purchased ? (visible ? 'Hide hint' : 'Show hint') : 'Use hint';
+      button.setAttribute('aria-pressed', String(visible));
+      button.setAttribute('aria-label', `${button.textContent}: ${hintNames[kind]}`);
+      summary.setAttribute('aria-label', purchased
+        ? `${visible ? 'Hide' : 'Show'} ${hintNames[kind]} hint`
+        : `${hintNames[kind]} hint`);
+    }
+  };
+  const applyOverlayHint = async (kind: OverlayHintKind) => {
+    const overlay = overlays[kind];
+    if (!target || overlay.pending || submitted || activeHints.has(kind)) return;
+    const round = generation;
+    const currentTarget = target;
+    overlay.pending = true;
+    hintStatus.textContent = `Loading ${hintNames[kind].toLowerCase()}...`;
+    updateHintControls();
+    try {
+      const renderer = await overlayLoaders[kind]();
+      const image = await renderer.load();
+      if (destroyed || round !== generation || submitted || target !== currentTarget) return;
+      renderer.draw(image, overlay.canvas, currentTarget);
+      activeHints.add(kind);
+      overlay.visible = true;
+      overlay.canvas.hidden = false;
+      hintStatus.textContent = `${hintNames[kind]} hint used: -${hintCosts[kind]} base points.`;
+    } catch (error) {
+      if (destroyed || round !== generation) return;
+      hintStatus.textContent = `Could not load ${hintNames[kind].toLowerCase()}. No points were charged; try again.`;
+      console.error(`Unable to load ${hintNames[kind].toLowerCase()}:`, error);
+    } finally {
+      if (!destroyed && round === generation) {
+        overlay.pending = false;
+        updateHintControls();
+      }
+    }
+  };
+  const applyHint = (kind: HintKind) => {
+    if (!target || !snippetClues) return;
+    if (kind === 'colors' && activeHints.has(kind)) {
+      colorsVisible = !colorsVisible;
+      updatePreview();
+      updateHintControls();
+      hintStatus.textContent = `${hintNames[kind]} ${colorsVisible ? 'shown' : 'hidden'}.`;
+      return;
+    }
+    if (kind !== 'colors' && activeHints.has(kind)) {
+      const overlay = overlays[kind];
+      overlay.visible = !overlay.visible;
+      overlay.canvas.hidden = !overlay.visible;
+      hintStatus.textContent = `${hintNames[kind]} ${overlay.visible ? 'shown' : 'hidden'}.`;
+      updateHintControls();
+      return;
+    }
+    if (submitted || activeHints.has(kind)) return;
+    if (kind !== 'colors') {
+      void applyOverlayHint(kind);
+      return;
+    }
+    activeHints.add(kind);
+    colorsVisible = true;
+    updatePreview();
+    updateHintControls();
+    hintStatus.textContent = `${hintNames[kind]} hint used: -${hintCosts[kind]} base points.`;
+  };
+  for (const kind of hintKinds) {
+    const details = getElement(`.challenge-hint[data-hint="${kind}"]`, HTMLDetailsElement);
+    const summary = details.querySelector('summary');
+    const button = details.querySelector('button');
+    if (!(summary instanceof HTMLElement) || !(button instanceof HTMLButtonElement)) {
+      throw new Error(`Missing ${kind} hint controls.`);
+    }
+    let drag: { pointerId: number; x: number; y: number; moved: boolean } | undefined;
+    let suppressClick = false;
+    summary.addEventListener('pointerdown', (event) => {
+      suppressClick = false;
+      if (event.button !== 0 || !target || submitted || activeHints.has(kind)) return;
+      drag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+      summary.setPointerCapture(event.pointerId);
+    });
+    summary.addEventListener('pointermove', (event) => {
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) >= 6) {
+        drag.moved = true;
+        details.classList.add('is-dragging');
+        summary.style.transform = `translate(${event.clientX - drag.x}px, ${event.clientY - drag.y}px)`;
+      }
+    });
+    summary.addEventListener('pointerup', (event) => {
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      if (drag.moved) {
+        suppressClick = true;
+        const bounds = previewFrame.getBoundingClientRect();
+        if (event.clientX >= bounds.left && event.clientX <= bounds.right
+          && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+          applyHint(kind);
+          details.open = false;
+        } else {
+          hintStatus.textContent = 'Drop the hint on the map snippet to use it.';
+        }
+      }
+      drag = undefined;
+      details.classList.remove('is-dragging');
+      summary.style.transform = '';
+    });
+    summary.addEventListener('pointercancel', () => {
+      drag = undefined;
+      details.classList.remove('is-dragging');
+      summary.style.transform = '';
+    });
+    summary.addEventListener('click', (event) => {
+      if (suppressClick) {
+        event.preventDefault();
+        suppressClick = false;
+      } else if (activeHints.has(kind)) {
+        event.preventDefault();
+        details.open = false;
+        applyHint(kind);
+      }
+    });
+    button.addEventListener('click', () => {
+      applyHint(kind);
+      details.open = false;
+    });
+  }
 
   const startRound = async () => {
     const round = ++generation;
@@ -281,13 +526,37 @@ export const addLocationChallenge = (
     target = undefined;
     guess = undefined;
     submitted = false;
-    images = [];
+    background = '';
+    colorImage = '';
+    foregrounds = [];
+    colorsVisible = false;
+    snippetCapitals.replaceChildren();
+    snippetClues = undefined;
+    snippetPopulation = undefined;
+    guessGeneration += 1;
+    guessSurvey = undefined;
+    for (const kind of overlayKinds) {
+      const overlay = overlays[kind];
+      overlay.pending = false;
+      overlay.visible = false;
+      overlay.canvas.hidden = true;
+    }
+    activeHints.clear();
+    populationClue.textContent = '…';
+    surveyPopulation.textContent = 'Loading';
+    populationClueLabel.setAttribute('aria-label', 'Population density: loading');
+    hintStatus.textContent = '';
+    updateHintControls();
     answerLayers.clearLayers();
     scratchStart = undefined;
     scratched = false;
     resetCover();
     previewImage.removeAttribute('src');
+    colorsImage.removeAttribute('src');
+    colorsImage.hidden = true;
+    foregroundImage.removeAttribute('src');
     dialogClues.hidden = true;
+    for (const details of container.querySelectorAll('details')) details.open = false;
     submitButton.hidden = true;
     result.hidden = false;
     result.textContent = 'Generating map snippet...';
@@ -300,20 +569,50 @@ export const addLocationChallenge = (
         if (destroyed || round !== generation) return;
         if (!snippet) continue;
         target = nextTarget;
-        images = snippet.images;
+        background = snippet.background;
+        colorImage = snippet.colors;
+        foregrounds = snippet.foregrounds;
+        for (const point of getSnippetCapitalPositions(nextTarget)) {
+          const marker = document.createElement('span');
+          marker.className = 'capital-marker challenge-capital-marker';
+          marker.style.left = `${100 * point.x / snippetWidth}%`;
+          marker.style.top = `${100 * point.y / snippetHeight}%`;
+          marker.innerHTML = `${matitaSvg(Circle, mapInk, 18)}<span></span>`;
+          snippetCapitals.append(marker);
+        }
+        snippetClues = snippet.clues;
         oceanClue.textContent = `${Math.round(snippet.clues.oceanPercent)}%`;
         countriesClue.textContent = String(snippet.clues.countries);
+        surveyOcean.textContent = oceanClue.textContent;
+        surveyCountries.textContent = countriesClue.textContent;
         mountainsClue.textContent = String(snippet.clues.mountains);
         forestsClue.textContent = String(snippet.clues.forests);
-        riversClue.textContent = String(snippet.clues.rivers);
         oceanClueLabel.setAttribute('aria-label', `Ocean: ${oceanClue.textContent}`);
         countriesClueLabel.setAttribute('aria-label', `Countries: ${countriesClue.textContent}`);
-        mountainsClueLabel.setAttribute('aria-label', `Mountains: ${mountainsClue.textContent}`);
-        forestsClueLabel.setAttribute('aria-label', `Forests: ${forestsClue.textContent}`);
-        riversClueLabel.setAttribute('aria-label', `River features: ${riversClue.textContent}`);
         dialogClues.hidden = false;
         result.hidden = true;
+        updateHintControls();
         updatePreview();
+        void (async () => {
+          try {
+            const population = await import('./population-count');
+            const counts = await population.loadPopulationCounts();
+            if (destroyed || round !== generation) return;
+            const bounds = getSnippetBounds(nextTarget);
+            const value = population.populationBracket(population.estimatePopulation(counts, bounds), bounds, snippet.clues.oceanPercent);
+            snippetPopulation = value;
+            updateGuessSurvey();
+            populationClue.textContent = value;
+            surveyPopulation.textContent = value;
+            populationClueLabel.setAttribute('aria-label', `Population density: ${value}`);
+          } catch (error) {
+            if (destroyed || round !== generation) return;
+            populationClue.textContent = 'N/A';
+            surveyPopulation.textContent = 'Unavailable';
+            populationClueLabel.setAttribute('aria-label', 'Population density unavailable');
+            console.error('Unable to load snippet population:', error);
+          }
+        })();
         return;
       }
       throw new Error('Unable to find a snippet outside Antarctica with visible land.');
@@ -333,29 +632,63 @@ export const addLocationChallenge = (
 
   const placeGuess = (location: L.LatLng) => {
     if (!map.hasLayer(enabled) || !target || submitted) return;
-    guess = location;
+    const currentGuess = L.latLng(location.lat, ((location.lng + 180) % 360 + 360) % 360 - 180);
+    guess = currentGuess;
+    const request = ++guessGeneration;
     answerLayers.clearLayers();
+    guessSurvey = undefined;
     const guessPane = map.getPane('challenge-guess') ?? map.createPane('challenge-guess');
     guessPane.style.zIndex = '1000';
-    L.rectangle(getSnippetBounds(location), {
-      pane: 'challenge-guess',
-      color: '#d21f2b',
-      weight: 2,
-      dashArray: '2 4',
-      fillColor: '#d21f2b',
-      fillOpacity: 0.2,
-      interactive: false,
-    }).addTo(answerLayers);
+    const bounds = getSnippetBounds(currentGuess);
+    createGuessFootprint(bounds).addTo(answerLayers);
+    try {
+      const survey = surveyLocation(currentGuess);
+      const element = document.createElement('div');
+      element.className = 'challenge-dialog-clues challenge-guess-survey';
+      element.setAttribute('role', 'group');
+      element.setAttribute('aria-label', 'Guess land survey');
+      element.innerHTML = `
+        <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(MapPin, 'currentColor')}</span>
+        <span class="challenge-clue challenge-ocean-clue" aria-label="Ocean"><span aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span><span></span></span>
+        <span class="challenge-clue challenge-countries-clue" aria-label="Countries"><span aria-hidden="true">${matitaSvg(Flag, 'currentColor')}</span><span></span></span>
+        <span class="challenge-clue challenge-population-clue" aria-label="Population density"><span aria-hidden="true">${matitaSvg(Users, 'currentColor')}</span><span></span></span>`;
+      guessSurvey = { ...survey, element };
+      updateGuessSurvey();
+      L.marker([bounds.getNorth(), currentGuess.lng], {
+        pane: 'challenge-guess',
+        interactive: false,
+        keyboard: false,
+        icon: L.divIcon({ className: 'challenge-guess-survey-anchor', html: element, iconSize: [0, 0] }),
+      }).addTo(answerLayers);
+      void (async () => {
+        try {
+          const population = await import('./population-count');
+          const counts = await population.loadPopulationCounts();
+          if (destroyed || request !== guessGeneration || !guessSurvey) return;
+          guessSurvey.population = population.populationBracket(population.estimatePopulation(counts, bounds), bounds, survey.oceanPercent);
+          updateGuessSurvey();
+        } catch (error) {
+          if (destroyed || request !== guessGeneration || !guessSurvey) return;
+          const label = guessSurvey.element.querySelector('.challenge-population-clue');
+          if (label?.lastElementChild) label.lastElementChild.textContent = 'N/A';
+          console.error('Unable to load guess population density:', error);
+        }
+      })();
+    } catch (error) {
+      result.hidden = false;
+      result.textContent = 'Could not calculate the guess survey.';
+      console.error('Unable to calculate guess survey:', error);
+    }
     const guessIcon = L.divIcon({
       className: 'challenge-guess-marker',
-      html: matitaSvg(X, '#d21f2b', 28),
+      html: matitaSvg(X, markerColor, 28),
       iconSize: [28, 28],
       iconAnchor: [14, 14],
     });
-    L.marker(location, { icon: guessIcon, pane: 'challenge-guess', interactive: false })
+    L.marker(currentGuess, { icon: guessIcon, pane: 'challenge-guess', interactive: false })
       .addTo(answerLayers);
     submitButton.hidden = false;
-    result.hidden = true;
+    if (guessSurvey) result.hidden = true;
   };
   const onMapClick = (event: L.LeafletMouseEvent) => placeGuess(event.latlng);
   const onOverlayChange = () => {
@@ -367,29 +700,34 @@ export const addLocationChallenge = (
   submitButton.addEventListener('click', () => {
     if (!target || !guess || submitted) return;
     submitted = true;
+    if (overlayKinds.some((kind) => overlays[kind].pending)) {
+      hintStatus.textContent = 'Loading hints were not used before submitting; no points were charged for them.';
+    }
+    updateHintControls();
     submitButton.hidden = true;
     const distance = target.distanceTo(guess) / 1000;
     updateProgress();
-    const score = scoreGuess(distance, remaining);
+    const cost = [...activeHints].reduce((total, hint) => total + hintCosts[hint], 0);
+    const score = scoreGuess(distance, remaining, cost);
     const answerIcon = L.divIcon({
       className: 'challenge-answer-marker',
-      html: matitaSvg(MapPin, '#a52c2c', 32),
+      html: matitaSvg(MapPin, markerColor, 32),
       iconSize: [32, 32],
       iconAnchor: [16, 30],
     });
     L.marker(target, { icon: answerIcon, pane: 'challenge-guess', zIndexOffset: 100001 })
       .bindTooltip('Actual location', { permanent: true, direction: 'top' }).addTo(answerLayers);
     result.hidden = false;
-    result.textContent = `${Math.round(distance).toLocaleString()} km away · Base: ${score.base.toLocaleString()} × ${score.multiplier.toFixed(2)}x · Final score: ${score.final.toLocaleString()}. Open the map for a new round.`;
+    result.textContent = `${Math.round(distance).toLocaleString()} km away · (Base: ${score.base.toLocaleString()} - hints: ${cost.toLocaleString()}) × ${score.multiplier.toFixed(2)}x · Final score: ${score.final.toLocaleString()}. Open the map for a new round.`;
     map.fitBounds(L.latLngBounds([guess, target]).pad(0.25), { maxZoom: 7 });
   });
   previewButton.addEventListener('click', () => {
     largeFrame.append(previewFrame);
     dialog.showModal();
   });
-  closeButton.innerHTML = `${matitaSvg(X, '#2c1c0e')}<span>Close</span>`;
   closeButton.addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
+    scratchSound.stop();
     if (destroyed) return;
     brushCursor.hidden = true;
     previewButton.prepend(previewFrame);
@@ -397,13 +735,13 @@ export const addLocationChallenge = (
   dialog.addEventListener('click', (event) => {
     if (event.target === dialog) dialog.close();
   });
-  newButton.innerHTML = `${matitaSvg(RefreshCw, '#2c1c0e')}<span>New snippet</span>`;
   newButton.addEventListener('click', () => { void startRound(); });
   enabled.on('add', () => {
     container.hidden = false;
     if (!target) void startRound();
   });
   enabled.on('remove', () => {
+    scratchSound.stop();
     container.hidden = true;
     if (dialog.open) dialog.close();
     map.removeLayer(answerLayers);
@@ -415,8 +753,11 @@ export const addLocationChallenge = (
 
   return {
     layer: enabled,
+    logoElement,
     remove: () => {
       destroyed = true;
+      guessGeneration += 1;
+      scratchSound.stop();
       if (progressFrame !== undefined) cancelAnimationFrame(progressFrame);
       renderController?.abort();
       map.off('click', onMapClick);

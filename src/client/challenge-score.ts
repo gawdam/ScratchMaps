@@ -14,12 +14,13 @@ export const scratchMultiplier = (remaining: number): number => {
   if (!Number.isFinite(remaining) || remaining < 0 || remaining > 1) {
     throw new RangeError('Scratch-cover fraction must be between 0 and 1.');
   }
-  return Math.round((1 + remaining) * 100) / 100;
+  return Math.round((1 + Math.expm1(remaining) / Math.expm1(1)) * 100) / 100;
 };
 
-export const scoreGuess = (distanceKm: number, remaining: number) => {
+export const scoreGuess = (distanceKm: number, remaining: number, hintCost = 0) => {
   if (!Number.isFinite(distanceKm) || distanceKm < 0) throw new RangeError('Distance must be non-negative.');
+  if (!Number.isInteger(hintCost) || hintCost < 0) throw new RangeError('Hint cost must be a non-negative integer.');
   const base = Math.round(5000 * Math.exp(-Math.max(0, distanceKm - 30) / 2000));
   const multiplier = scratchMultiplier(remaining);
-  return { base, multiplier, final: Math.round(base * multiplier) };
+  return { base, multiplier, final: Math.round(Math.max(0, base - hintCost) * multiplier) };
 };

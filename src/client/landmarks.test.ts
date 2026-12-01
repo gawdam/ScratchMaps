@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import capitals from './capital-data.json';
 import { visibleLandmarks, type Landmark } from './landmarks';
 
 const landmark = (name: string, x: number, y: number, minZoomOffset = 0): Landmark => ({
@@ -39,5 +40,16 @@ describe('visibleLandmarks', () => {
     expect(visibleLandmarks(candidates, project, size, 4.9, 2)).toEqual([first]);
     expect(visibleLandmarks(candidates, project, size, 5, 2)).toEqual([first, overlap]);
     expect(visibleLandmarks(candidates, project, size, 6, 2)).toEqual([first, overlap]);
+  });
+
+  it('selects capital cities with the same viewport and zoom rules', () => {
+    const city = capitals.find((capital) => capital.name === 'Juba');
+    expect(city).toBeDefined();
+    if (!city) throw new Error('Missing Juba in capital data.');
+    expect(visibleLandmarks([city], () => ({ x: 100, y: 100 }), size, 5, 2)).toEqual([city]);
+    expect(visibleLandmarks([city], () => ({ x: 250, y: 250 }), size, 5, 2)).toEqual([]);
+    for (const name of ['Astana', 'Gitega', 'Dodoma', 'Porto-Novo', 'Sri Jayawardenepura Kotte']) {
+      expect(capitals.some((capital) => capital.name === name)).toBe(true);
+    }
   });
 });

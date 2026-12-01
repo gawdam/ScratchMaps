@@ -34,14 +34,14 @@ for (let index = 0; index < Math.max(mountains.length, forests.length); index +=
 
 type Point = { x: number; y: number };
 
-export const visibleLandmarks = (
-  candidates: Landmark[],
-  project: (landmark: Landmark) => Point,
+export const visibleLandmarks = <T extends Pick<Landmark, 'lat' | 'lng' | 'minZoomOffset'>>(
+  candidates: T[],
+  project: (landmark: T) => Point,
   size: Point,
   zoom: number,
   minZoom: number
-): Landmark[] => {
-  const selected: Landmark[] = [];
+): T[] => {
+  const selected: T[] = [];
   const spacing = 52;
   const occupied = new Map<string, Point[]>();
 
