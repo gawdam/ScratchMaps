@@ -18,6 +18,9 @@ import { addLocationChallenge } from './location-challenge';
 import { coastlineContours, defaultMapColors, landBorderShading, mapCoastShadow, mapInk, mapOceanDeep } from './map-style';
 import { createMapFilters } from './map-filters';
 import { isTutorialComplete } from './tutorial-storage';
+import { installButtonClickSounds } from './ui-sound';
+
+installButtonClickSounds();
 import { Tutorial } from './tutorial';
 import { countryLabelInBounds, prepareCountryLabel, showDetailNames, type MapLabel } from './map-labels';
 import riverLabels from './river-label-data.json';
@@ -35,6 +38,7 @@ const ScratchMapsLogo = () => <WordSticker tone="mustard" size={30} tilt={-2}>Sc
 
 export const App = () => {
   const mapElement = useRef<HTMLDivElement>(null);
+  const challengeRef = useRef<ReturnType<typeof addLocationChallenge> | null>(null);
   const [challengeLogo, setChallengeLogo] = useState<HTMLDivElement | null>(null);
 
   const [progress, setProgress] = useState(8);
@@ -44,6 +48,10 @@ export const App = () => {
   const [assetsLoaded, setAssetsLoaded] = useState(false);
   const [loadingDone, setLoadingDone] = useState(false);
   const [tutorialDismissed, setTutorialDismissed] = useState(isTutorialComplete);
+
+  useEffect(() => {
+    if (loadingDone) challengeRef.current?.activate();
+  }, [loadingDone]);
 
   useEffect(() => {
     let frame = 0;
@@ -582,6 +590,7 @@ export const App = () => {
       population,
       temperature,
     }, countryColors, countryCoastline, landmarkAssets, mapColors);
+    challengeRef.current = challenge;
     setChallengeLogo(challenge.logoElement);
     const filterControl = createMapFilters(map, {
       colors: coloredCountries, rivers, landmarks: landmarkMarkers, capitals: capitalMarkers, names, population, temperature,
@@ -615,6 +624,7 @@ export const App = () => {
       setChallengeLogo(null);
       filterControl.remove();
       creditsControl.remove();
+      challengeRef.current = null;
       challenge.remove();
       map.remove();
     };

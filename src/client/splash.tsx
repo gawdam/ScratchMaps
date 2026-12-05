@@ -4,6 +4,9 @@ import { context, requestExpandedMode } from '@devvit/web/client';
 import { Button, PlopProvider, Tag, WordSticker } from '@plop-ui/react';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { installButtonClickSounds } from './ui-sound';
+
+installButtonClickSounds();
 
 export const Splash = () => {
   return (

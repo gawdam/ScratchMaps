@@ -22,7 +22,7 @@ const steps: TutorialStep[] = [
   {
     title: 'Your objective',
     text: 'This is the snippet. You have to locate this snippet on the world map.',
-    action: 'Tap the snippet to enlarge it.',
+    action: 'Tap the snippet to open it before the timer runs out.',
     target: '.challenge-preview-button',
     advance: { kind: 'click', selector: '.challenge-preview-button' },
   },
@@ -102,6 +102,12 @@ export const Tutorial = ({ onFinish }: { onFinish: () => void }) => {
   useEffect(() => {
     advanceRef.current = advance;
   });
+
+  useEffect(() => {
+    const onTimeout = () => onFinish();
+    document.addEventListener('challenge:timeout', onTimeout);
+    return () => document.removeEventListener('challenge:timeout', onTimeout);
+  }, [onFinish]);
 
   useEffect(() => {
     if (!dialog) return;

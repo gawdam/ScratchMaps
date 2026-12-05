@@ -1,12 +1,14 @@
 import L from 'leaflet';
-import { Check, Circle, Droplet, Eye, Fish, Flag, Info, MapPin, Mountain, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
+import { Check, Circle, Droplet, Eye, Fish, Flag, Info, MapPin, Mountain, Move, Maximize, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
 import type { Feature, FeatureCollection, LineString } from 'geojson';
 import { createLocationPicker } from './challenge-location';
 import { filterCosts } from './map-filters';
 import { remainingCoverFraction, scoreGuess, scratchMultiplier } from './challenge-score';
 import { matitaSvg } from './icon-svg';
 import { foilBase, foilStripe, mapInk, markerColor, type MapColors } from './map-style';
-import { createScratchSound } from './scratch-sound';
+import { ScratchAudioEngine } from './scratch-sound';
+import { playLineDraw, playStamp } from './ui-sound';
+import { showScorePopup } from './score-popup';
 import { createLandSurveyor, createSnippetRenderer, getSnippetBounds, getSnippetCapitalPositions, snippetHeight, snippetWidth, type GuessSurveyResult, type LandmarkAssets, type SnippetClues } from './snippet-renderer';
 import type { PopulationBracket } from './population-count';
 import { worldCountries } from './world-countries';
@@ -29,6 +31,7 @@ type OverlayRenderer = {
 const hintKinds: HintKind[] = ['population', 'temperature', 'colors'];
 const overlayKinds: OverlayHintKind[] = ['population', 'temperature'];
 const hintCosts: Record<HintKind, number> = filterCosts;
+const roundDurationMs = 60_000;
 const populationLabels: Record<PopulationBracket, string> = { HIGH: 'HI', MEDIUM: 'MED', LOW: 'LO', 'ALMOST NONE': '-' };
 const formatTemperature = (value: number | undefined): string => value === undefined ? 'N/A' : `${Math.round(value)}°C`;
 const overlayLoaders: Record<OverlayHintKind, () => Promise<OverlayRenderer>> = {
@@ -97,9 +100,11 @@ export const addLocationChallenge = (
   container.setAttribute('aria-label', 'Location challenge');
   container.innerHTML = `
     <div class="challenge-preview">
-      <button class="challenge-preview-button" type="button" aria-label="Map snippet. Drag to scratch the cover, or click to enlarge.">
+      <button class="challenge-preview-button" type="button" aria-label="Open map snippet to scratch">
         <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" /><canvas class="challenge-population-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><canvas class="challenge-temperature-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><img class="challenge-preview-colors" alt="" hidden /><img class="challenge-preview-foreground" alt="" /><span class="challenge-capitals" aria-hidden="true"></span><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, markerColor, 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
       </button>
+      <button class="challenge-preview-move" type="button" aria-label="Move snippet; use arrow keys" title="Drag to move snippet">${matitaSvg(Move, 'currentColor')}</button>
+      <button class="challenge-preview-resize" type="button" aria-label="Resize snippet; use arrow keys" title="Drag to resize snippet">${matitaSvg(Maximize, 'currentColor')}</button>
     </div>
     <dialog class="challenge-dialog" aria-label="Map snippet">
       <button class="challenge-close" type="button" aria-label="Close" title="Close">${matitaSvg(X, 'currentColor')}</button>
@@ -167,6 +172,9 @@ export const addLocationChallenge = (
     return element;
   };
   const previewButton = getElement('.challenge-preview-button', HTMLButtonElement);
+  const preview = getElement('.challenge-preview', HTMLDivElement);
+  const moveHandle = getElement('.challenge-preview-move', HTMLButtonElement);
+  const resizeHandle = getElement('.challenge-preview-resize', HTMLButtonElement);
   const previewFrame = getElement('.challenge-preview-frame', HTMLSpanElement);
   const progress = getElement('.challenge-progress', HTMLDivElement);
   const progressFill = getElement('.challenge-progress-fill', HTMLSpanElement);
@@ -208,9 +216,25 @@ export const addLocationChallenge = (
   const eraserControl = getElement('.challenge-eraser', HTMLFieldSetElement);
   const scratchContext = scratchCover.getContext('2d', { willReadFrequently: true });
   if (!scratchContext) throw new Error('Canvas rendering is unavailable for the scratch cover.');
-  const scratchAudio = new Audio(new URL('../../sounds/paper-scratch-2.mp3', import.meta.url).href);
-  scratchAudio.preload = 'auto';
-  const scratchSound = createScratchSound(scratchAudio);
+  const scratchSound = new ScratchAudioEngine();
+  let lastScratchTime = 0;
+  // Samples the brush footprint; foil counts as fresh while it is still mostly opaque.
+  const isFreshFoil = (from: { x: number; y: number }, to: { x: number; y: number }) => {
+    const radius = eraserSize / 2;
+    const samples = [to, { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 }];
+    let opaque = 0;
+    let total = 0;
+    for (const { x, y } of samples) {
+      for (const [dx, dy] of [[0, 0], [radius / 2, 0], [-radius / 2, 0], [0, radius / 2], [0, -radius / 2]]) {
+        const sx = Math.round(x + (dx ?? 0));
+        const sy = Math.round(y + (dy ?? 0));
+        total += 1;
+        if (sx < 0 || sy < 0 || sx >= scratchCover.width || sy >= scratchCover.height) continue;
+        if ((scratchContext.getImageData(sx, sy, 1, 1).data[3] ?? 0) > 128) opaque += 1;
+      }
+    }
+    return opaque / total > 0.2;
+  };
   const dialog = getElement('.challenge-dialog', HTMLDialogElement);
   const logoElement = getElement('.challenge-brand', HTMLDivElement);
   const largeFrame = getElement('.challenge-large-frame', HTMLDivElement);
@@ -226,14 +250,96 @@ export const addLocationChallenge = (
     </button>
   `;
   const submitButton = submitContainer.querySelector<HTMLButtonElement>('.challenge-submit-button');
+  let cancelReveal: (() => void) | undefined;
   const result = submitContainer.querySelector<HTMLOutputElement>('.challenge-result');
   if (!submitButton || !result) throw new Error('Missing location challenge controls.');
+  const timer = document.createElement('div');
+  timer.className = 'challenge-timer';
+  timer.setAttribute('role', 'timer');
+  timer.setAttribute('aria-label', 'Time remaining');
+  timer.hidden = true;
+  map.getContainer().append(timer);
+  let activated = false;
+  let startedAt: number | undefined;
+  let timerInterval: ReturnType<typeof setInterval> | undefined;
+  const stopTimer = () => {
+    if (timerInterval !== undefined) clearInterval(timerInterval);
+    timerInterval = undefined;
+  };
+  const elapsedSeconds = () => startedAt === undefined
+    ? 0
+    : Math.min(60, Math.max(0, Math.ceil((Date.now() - startedAt) / 1000)));
   L.DomEvent.disableClickPropagation(container);
   L.DomEvent.disableScrollPropagation(container);
   L.DomEvent.disableClickPropagation(submitContainer);
 
   control.onAdd = () => container;
   control.addTo(map);
+  let previewX = 0;
+  let previewY = 0;
+  const positionPreview = (dx: number, dy: number) => {
+    const bounds = map.getContainer().getBoundingClientRect();
+    const rect = preview.getBoundingClientRect();
+    const left = Math.max(bounds.left - rect.left, Math.min(dx, bounds.right - rect.right));
+    const top = Math.max(bounds.top - rect.top, Math.min(dy, bounds.bottom - rect.bottom));
+    previewX += left;
+    previewY += top;
+    preview.style.transform = `translate(${previewX}px, ${previewY}px)`;
+  };
+  const resizePreview = (change: number) => {
+    const bounds = map.getContainer().getBoundingClientRect();
+    const maximum = Math.min(560, bounds.width, bounds.height * snippetWidth / snippetHeight);
+    const minimum = Math.min(120, maximum);
+    if (maximum <= 0) return;
+    const width = Math.max(minimum, Math.min(maximum, preview.getBoundingClientRect().width + change));
+    preview.style.width = `${width}px`;
+    positionPreview(0, 0);
+  };
+  const installPreviewHandle = (handle: HTMLButtonElement, resize: boolean) => {
+    let activePointer: number | undefined;
+    let lastX = 0;
+    let lastY = 0;
+    handle.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || activePointer !== undefined) return;
+      event.stopPropagation();
+      activePointer = event.pointerId;
+      lastX = event.clientX;
+      lastY = event.clientY;
+      handle.setPointerCapture(event.pointerId);
+    });
+    handle.addEventListener('pointermove', (event) => {
+      if (event.pointerId !== activePointer) return;
+      event.stopPropagation();
+      const dx = event.clientX - lastX;
+      const dy = event.clientY - lastY;
+      if (resize) resizePreview(dx);
+      else positionPreview(dx, dy);
+      lastX = event.clientX;
+      lastY = event.clientY;
+    });
+    const release = (event: PointerEvent) => {
+      if (event.pointerId === activePointer) activePointer = undefined;
+    };
+    handle.addEventListener('pointerup', release);
+    handle.addEventListener('pointercancel', release);
+    handle.addEventListener('lostpointercapture', release);
+    handle.addEventListener('keydown', (event) => {
+      const delta = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -12
+        : event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 12 : 0;
+      if (!delta) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (resize) resizePreview(delta);
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') positionPreview(delta, 0);
+      else positionPreview(0, delta);
+    });
+  };
+  installPreviewHandle(moveHandle, false);
+  installPreviewHandle(resizeHandle, true);
+  const keepPreviewVisible = () => {
+    resizePreview(0);
+  };
+  map.on('resize', keepPreviewVisible);
   let remaining = 1;
   let initialCoverFraction = 1;
   let progressFrame: number | undefined;
@@ -257,7 +363,7 @@ export const addLocationChallenge = (
     }
   };
   const resetCover = () => {
-    scratchSound.stop();
+    scratchSound.stopScratch();
     if (progressFrame !== undefined) cancelAnimationFrame(progressFrame);
     progressFrame = undefined;
     scratchCover.hidden = false;
@@ -296,7 +402,7 @@ export const addLocationChallenge = (
     setRemaining(1);
   };
   const revealMap = () => {
-    scratchSound.stop();
+    scratchSound.stopScratch();
     scratchCover.hidden = true;
     brushCursor.hidden = true;
     eraserControl.hidden = true;
@@ -324,7 +430,7 @@ export const addLocationChallenge = (
     brushCursor.hidden = false;
   };
   scratchCover.addEventListener('pointerenter', updateBrushCursor);
-  scratchCover.addEventListener('pointerleave', () => { brushCursor.hidden = true; });
+  scratchCover.addEventListener('pointerleave', () => { brushCursor.hidden = true; scratchSound.stopScratch(); });
   const scratchPoint = (event: PointerEvent) => {
     const bounds = scratchCover.getBoundingClientRect();
     return {
@@ -333,10 +439,12 @@ export const addLocationChallenge = (
     };
   };
   scratchCover.addEventListener('pointerdown', (event) => {
-    if (!target || event.button !== 0) return;
+    if (!dialog.open || !target || event.button !== 0) return;
     const point = scratchPoint(event);
     scratchStart = { ...point, pointerId: event.pointerId };
     scratched = false;
+    lastScratchTime = event.timeStamp;
+    scratchSound.tap();
     scratchCover.setPointerCapture(event.pointerId);
   });
   scratchCover.addEventListener('pointermove', (event) => {
@@ -345,7 +453,12 @@ export const addLocationChallenge = (
     const point = scratchPoint(event);
     if (!scratched && Math.hypot(point.x - scratchStart.x, point.y - scratchStart.y) < 4) return;
     scratched = true;
-    scratchSound.scratch();
+    scratchSound.updateScratch(
+      Math.hypot(point.x - scratchStart.x, point.y - scratchStart.y) / Math.max(event.timeStamp - lastScratchTime, 1),
+      isFreshFoil(scratchStart, point),
+      eraserSize
+    );
+    lastScratchTime = event.timeStamp;
     scratchContext.globalCompositeOperation = 'destination-out';
     scratchContext.lineWidth = eraserSize;
     scratchContext.lineCap = 'round';
@@ -363,7 +476,7 @@ export const addLocationChallenge = (
     if (scratchStart?.pointerId === event.pointerId) {
       if (scratched) updateProgress();
       scratchStart = undefined;
-      scratchSound.stop();
+      scratchSound.stopScratch();
     }
   });
   scratchCover.addEventListener('pointercancel', (event) => {
@@ -372,13 +485,13 @@ export const addLocationChallenge = (
     scratchStart = undefined;
     scratched = false;
     brushCursor.hidden = true;
-    scratchSound.stop();
+    scratchSound.stopScratch();
   });
   scratchCover.addEventListener('lostpointercapture', (event) => {
     if (scratchStart?.pointerId !== event.pointerId) return;
     if (scratched) updateProgress();
     scratchStart = undefined;
-    scratchSound.stop();
+    scratchSound.stopScratch();
   });
   scratchCover.addEventListener('click', (event) => {
     if (scratched) {
@@ -465,6 +578,15 @@ export const addLocationChallenge = (
 
   const startRound = async () => {
     const round = ++generation;
+    if (dialog.open) {
+      dialog.close();
+      previewButton.prepend(previewFrame);
+      map.getContainer().append(timer);
+    }
+    stopTimer();
+    startedAt = undefined;
+    timer.hidden = true;
+    cancelReveal?.();
     renderController?.abort();
     const controller = new AbortController();
     renderController = controller;
@@ -548,6 +670,11 @@ export const addLocationChallenge = (
         dialogClues.hidden = false;
         result.hidden = true;
         syncFilters();
+        keepPreviewVisible();
+        startedAt = Date.now();
+        timer.textContent = '1:00';
+        timer.hidden = false;
+        timerInterval = setInterval(updateTimer, 250);
         void (async () => {
           try {
             const population = await import('./population-count');
@@ -604,7 +731,7 @@ export const addLocationChallenge = (
   };
 
   const placeGuess = (location: L.LatLng) => {
-    if (!map.hasLayer(enabled) || !target || submitted) return;
+    if (!map.hasLayer(enabled) || !target || submitted || updateTimer()) return;
     const currentGuess = L.latLng(location.lat, ((location.lng + 180) % 360 + 360) % 360 - 180);
     guess = currentGuess;
     const request = ++guessGeneration;
@@ -688,16 +815,22 @@ export const addLocationChallenge = (
     submitButton.hidden = false;
     if (guessSurvey) result.hidden = true;
   };
-  const onMapClick = (event: L.LeafletMouseEvent) => placeGuess(event.latlng);
+  const onMapClick = (event: L.LeafletMouseEvent) => {
+    placeGuess(event.latlng);
+    playStamp();
+  };
   const onOverlayChange = () => {
     if (target) syncFilters();
   };
   map.on('click', onMapClick);
   map.on('overlayadd overlayremove', onOverlayChange);
 
-  submitButton.addEventListener('click', () => {
+  const submitGuess = () => {
     if (!target || !guess || submitted) return;
+    const timeTaken = elapsedSeconds();
+    stopTimer();
     submitted = true;
+    if (dialog.open) dialog.close();
     if (overlayKinds.some((kind) => overlays[kind].pending)) {
       hintStatus.textContent = 'Loading filters were not used before submitting; no points were charged for them.';
     }
@@ -715,17 +848,86 @@ export const addLocationChallenge = (
     L.marker(target, { icon: answerIcon, pane: 'challenge-guess', zIndexOffset: 100001 })
       .bindTooltip('Actual location', { permanent: true, direction: 'top' }).addTo(answerLayers);
     result.hidden = false;
-    result.textContent = `${Math.round(distance).toLocaleString()} km away · (Base: ${score.base.toLocaleString()} - hints: ${cost.toLocaleString()}) × ${score.multiplier.toFixed(2)}x · Final score: ${score.final.toLocaleString()}. Open the map for a new round.`;
+    result.textContent = `${Math.round(distance).toLocaleString()} km away · Final score: ${score.final.toLocaleString()}. Open the map for a new round.`;
     map.fitBounds(L.latLngBounds([guess, target]).pad(0.25), { maxZoom: 7 });
+
+    const from = guess;
+    const to = target;
+    const line = L.polyline([from, from], {
+      color: markerColor,
+      weight: 4,
+      opacity: 0.95,
+      dashArray: '1 9',
+      lineCap: 'round',
+      className: 'challenge-route-line',
+      pane: 'challenge-guess',
+      interactive: false,
+    }).addTo(answerLayers);
+    const drawMs = 1200;
+    const startAt = performance.now();
+    let frame = 0;
+    let finished = false;
+    let disposePopup: (() => void) | undefined;
+    const showPopup = () => {
+      if (destroyed || finished) return;
+      finished = true;
+      disposePopup = showScorePopup(map.getContainer(), {
+        distanceKm: distance,
+        timeTaken,
+        base: score.base,
+        hintCost: cost,
+        multiplier: score.multiplier,
+        final: score.final,
+      });
+    };
+    const step = (now: number) => {
+      const t = Math.min(1, (now - startAt) / drawMs);
+      const eased = 1 - (1 - t) ** 2;
+      line.setLatLngs([from, L.latLng(from.lat + (to.lat - from.lat) * eased, from.lng + (to.lng - from.lng) * eased)]);
+      if (t < 1) frame = requestAnimationFrame(step);
+      else showPopup();
+    };
+    playLineDraw(drawMs / 1000);
+    frame = requestAnimationFrame(step);
+    cancelReveal = () => {
+      cancelAnimationFrame(frame);
+      finished = true;
+      disposePopup?.();
+      cancelReveal = undefined;
+    };
+  };
+  const updateTimer = () => {
+    if (startedAt === undefined || submitted) return false;
+    const milliseconds = Math.max(0, roundDurationMs - (Date.now() - startedAt));
+    const seconds = Math.ceil(milliseconds / 1000);
+    timer.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    if (milliseconds > 0) return false;
+    stopTimer();
+    if (!guess) placeGuessAtTimeout();
+    document.dispatchEvent(new Event('challenge:timeout'));
+    submitGuess();
+    return true;
+  };
+  const placeGuessAtTimeout = () => {
+    // Temporarily stop the clock so placing the fallback cannot trigger expiration again.
+    const start = startedAt;
+    startedAt = undefined;
+    placeGuess(map.getCenter());
+    startedAt = start;
+  };
+  submitButton.addEventListener('click', () => {
+    if (!updateTimer()) submitGuess();
   });
   previewButton.addEventListener('click', () => {
     largeFrame.append(previewFrame);
+    dialog.append(timer);
     dialog.showModal();
   });
   closeButton.addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
-    scratchSound.stop();
-    if (destroyed) return;
+    scratchSound.stopScratch();
+    if (destroyed || dialog.open) return;
+    map.getContainer().append(timer);
     brushCursor.hidden = true;
     previewButton.prepend(previewFrame);
   });
@@ -735,10 +937,17 @@ export const addLocationChallenge = (
   newButton.addEventListener('click', () => { void startRound(); });
   enabled.on('add', () => {
     container.hidden = false;
-    if (!target) void startRound();
+    if (activated && !target) void startRound();
   });
   enabled.on('remove', () => {
-    scratchSound.stop();
+    stopTimer();
+    startedAt = undefined;
+    timer.hidden = true;
+    cancelReveal?.();
+    target = undefined;
+    generation += 1;
+    renderController?.abort();
+    scratchSound.stopScratch();
     container.hidden = true;
     if (dialog.open) dialog.close();
     map.removeLayer(answerLayers);
@@ -751,18 +960,27 @@ export const addLocationChallenge = (
   return {
     layer: enabled,
     logoElement,
+    activate: () => {
+      if (activated || destroyed) return;
+      activated = true;
+      if (map.hasLayer(enabled)) void startRound();
+    },
     isFilterPurchased: (kind: HintKind) => activeHints.has(kind),
     remove: () => {
       destroyed = true;
+      stopTimer();
       guessGeneration += 1;
-      scratchSound.stop();
+      cancelReveal?.();
+      scratchSound.dispose();
       if (progressFrame !== undefined) cancelAnimationFrame(progressFrame);
       renderController?.abort();
       map.off('click', onMapClick);
+      map.off('resize', keepPreviewVisible);
       map.off('overlayadd overlayremove', onOverlayChange);
       if (dialog.open) dialog.close();
       control.remove();
       submitContainer.remove();
+      timer.remove();
     },
   };
 };
