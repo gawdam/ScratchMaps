@@ -6,6 +6,7 @@ import './index.css';
 import { StrictMode, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { context } from '@devvit/web/client';
 import { Circle, Info } from '@matita/icons';
 import { PlopProvider, Progress, Tag, WordSticker } from '@plop-ui/react';
 import L, { type StyleFunction } from 'leaflet';
@@ -14,11 +15,11 @@ import { colorCountries, getCountryCoastline, nationPalette } from './country-co
 import capitals from './capital-data.json';
 import { matitaSvg } from './icon-svg';
 import { landmarks, visibleLandmarks } from './landmarks';
-import { addLocationChallenge } from './location-challenge';
+import { addLocationChallenge, type DailyOptions } from './location-challenge';
 import { coastlineContours, defaultMapColors, landBorderShading, mapCoastShadow, mapInk, mapOceanDeep } from './map-style';
 import { createMapFilters } from './map-filters';
-import { isTutorialComplete } from './tutorial-storage';
 import { installButtonClickSounds } from './ui-sound';
+import { SoundToggle } from './sound-toggle';
 
 installButtonClickSounds();
 import { Tutorial } from './tutorial';
@@ -28,6 +29,9 @@ import { getRiverStyle } from './river-style';
 import type { LandmarkAssets } from './snippet-renderer';
 import { worldCountries } from './world-countries';
 import { worldLakes, worldRivers } from './world-water';
+import { trpc } from './trpc';
+import { DailyResults } from './daily-results';
+import { dailyJourneyReady } from './daily-journey';
 
 const landmarkAssets: LandmarkAssets = {
   mountain: { url: new URL('../../icons/mountains.png', import.meta.url).href, color: mapInk, size: 42 },
@@ -36,7 +40,8 @@ const landmarkAssets: LandmarkAssets = {
 
 const ScratchMapsLogo = () => <WordSticker tone="mustard" size={30} tilt={-2}>Scratch Maps</WordSticker>;
 
-export const App = () => {
+export const App = ({ daily }: { daily?: DailyOptions }) => {
+  const tutorialMode = document.documentElement.dataset.gameMode === 'tutorial';
   const mapElement = useRef<HTMLDivElement>(null);
   const challengeRef = useRef<ReturnType<typeof addLocationChallenge> | null>(null);
   const [challengeLogo, setChallengeLogo] = useState<HTMLDivElement | null>(null);
@@ -47,11 +52,7 @@ export const App = () => {
   const loadingElement = useRef<HTMLDivElement>(null);
   const [assetsLoaded, setAssetsLoaded] = useState(false);
   const [loadingDone, setLoadingDone] = useState(false);
-  const [tutorialDismissed, setTutorialDismissed] = useState(isTutorialComplete);
-
-  useEffect(() => {
-    if (loadingDone) challengeRef.current?.activate();
-  }, [loadingDone]);
+  const [tutorialDismissed, setTutorialDismissed] = useState(!tutorialMode);
 
   useEffect(() => {
     let frame = 0;
@@ -82,6 +83,8 @@ export const App = () => {
         const rendered = full > 0 ? Math.min(100, Math.max(0, (fill.getBoundingClientRect().width / full) * 100)) : 0;
         setRenderedProgress(rendered);
         if (shownProgress >= 100 && rendered >= 99.5) {
+          const ready = challengeRef.current?.activate();
+          if (daily && ready) dailyJourneyReady();
           setLoadingDone(true);
           return;
         }
@@ -90,7 +93,7 @@ export const App = () => {
     };
     frame = requestAnimationFrame(measure);
     return () => cancelAnimationFrame(frame);
-  }, [shownProgress, loadingDone]);
+  }, [shownProgress, loadingDone, daily]);
 
   useEffect(() => {
     let cancelled = false;
@@ -574,10 +577,6 @@ export const App = () => {
       });
       return group;
     };
-    const population = createOverlay('population density', async () => {
-      const renderer = await import('./population-heatmap');
-      return { image: await renderer.loadPopulationImage(), create: renderer.createPopulationMapLayer };
-    });
     const temperature = createOverlay('temperature', async () => {
       const renderer = await import('./temperature-heatmap');
       return { image: await renderer.loadTemperatureImage(), create: renderer.createTemperatureMapLayer };
@@ -587,13 +586,13 @@ export const App = () => {
       rivers,
       landmarkMarkers,
       capitalMarkers,
-      population,
+      names,
       temperature,
-    }, countryColors, countryCoastline, landmarkAssets, mapColors);
+    }, countryColors, countryCoastline, landmarkAssets, mapColors, { timed: !tutorialMode, ...(daily ? { daily } : {}) });
     challengeRef.current = challenge;
     setChallengeLogo(challenge.logoElement);
     const filterControl = createMapFilters(map, {
-      colors: coloredCountries, rivers, landmarks: landmarkMarkers, capitals: capitalMarkers, names, population, temperature,
+      colors: coloredCountries, rivers, landmarks: landmarkMarkers, capitals: capitalMarkers, names, temperature,
     }, challenge.isFilterPurchased).addTo(map);
     const creditsControl = new L.Control({ position: 'bottomleft' });
     creditsControl.onAdd = () => {
@@ -610,7 +609,14 @@ export const App = () => {
       rivers.setStyle(riverStyle);
     };
     map.on('zoomend', updateFeatureStyles);
-    setProgress(100);
+    void challenge.prepare().then(() => {
+      if (!disposed) setProgress(100);
+    }).catch((error: unknown) => {
+      if (disposed) return;
+      overlayStatus.textContent = 'Could not create a snippet. Try again.';
+      console.error('Unable to prepare location challenge:', error);
+      setProgress(100);
+    });
     return () => {
       disposed = true;
       overlayStatus.remove();
@@ -628,8 +634,9 @@ export const App = () => {
       challenge.remove();
       map.remove();
     };
-  }, [assetsLoaded]);
+  }, [assetsLoaded, tutorialMode, daily]);
 
+  const scratchDialog = challengeLogo?.closest('dialog');
   return (
     <PlopProvider surface="kraft" theme="light" paint={false} haptics={false} toaster={false}>
       <main className="fixed inset-0 h-screen w-screen">
@@ -643,6 +650,7 @@ export const App = () => {
           aria-label="Interactive world map. Click to place a location guess, or zoom and drag to explore."
         />
         {challengeLogo && createPortal(<ScratchMapsLogo />, challengeLogo)}
+        {scratchDialog && createPortal(<SoundToggle />, scratchDialog)}
         {loadingDone && !tutorialDismissed && <Tutorial onFinish={() => setTutorialDismissed(true)} />}
         {!loadingDone && (
           <div className="loading-screen" ref={loadingElement}>
@@ -655,8 +663,43 @@ export const App = () => {
   );
 };
 
+let dailyStart: ReturnType<typeof trpc.daily.start.mutate> | undefined;
+const DailyApp = () => {
+  const seed = context.postData?.seed;
+  const [error, setError] = useState(typeof seed === 'string' ? '' : 'This daily game is not available.');
+  const [options, setOptions] = useState<DailyOptions | null>(null);
+  const [showResults, setShowResults] = useState(false);
+
+  useEffect(() => {
+    if (typeof seed !== 'string') return;
+    let active = true;
+    dailyStart ??= trpc.daily.start.mutate();
+    const request = dailyStart;
+    void request.then((value) => {
+      if (active) setOptions({ ...value, seed, onError: setError, onResults: () => setShowResults(true) });
+    }).catch((failure: unknown) => {
+      if (active) {
+        console.error('Unable to start daily game:', failure);
+        setError('Could not start this daily game. Return to the post to try again.');
+      }
+    }).finally(() => {
+      if (dailyStart === request) dailyStart = undefined;
+    });
+    return () => { active = false; };
+  }, [seed]);
+
+  return (
+    <>
+      {showResults ? <DailyResults /> : options && <App daily={options} />}
+      {(!options || error) && <div className="loading-screen" role="status">{error || 'Preparing daily game...'}</div>}
+    </>
+  );
+};
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <SoundToggle />
+    {document.documentElement.dataset.gameMode === 'daily-results' ? <DailyResults /> :
+      document.documentElement.dataset.gameMode === 'daily' ? <DailyApp /> : <App />}
   </StrictMode>
 );

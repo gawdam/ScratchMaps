@@ -10,6 +10,19 @@
       },
       "game": {
         "entry": "game.html"
+      },
+      "tutorial": {
+        "entry": "tutorial.html"
+      },
+      "daily-splash": {
+        "inline": true,
+        "entry": "daily-splash.html"
+      },
+      "daily": {
+        "entry": "daily.html"
+      },
+      "daily-results": {
+        "entry": "daily-results.html"
       }
     }
   },
@@ -23,15 +36,23 @@
   "menu": {
     "items": [
       {
-        "label": "Create a new post",
+        "label": "Post navigation board",
         "description": "scratchmaps-test",
         "location": "subreddit",
         "forUserType": "moderator",
         "endpoint": "/internal/menu/post-create"
+      },
+      {
+        "label": "Create daily game",
+        "description": "Create a shared daily game",
+        "location": "subreddit",
+        "forUserType": "moderator",
+        "endpoint": "/internal/menu/daily-create"
       }
     ]
   },
   "permissions": {
+    "journeys": true,
     "reddit": {
       "enable": true,
       "asUser": [
@@ -43,6 +64,14 @@
   },
   "triggers": {
     "onAppInstall": "/internal/triggers/on-app-install"
+  },
+  "scheduler": {
+    "tasks": {
+      "daily-game": {
+        "endpoint": "/internal/scheduler/daily-game",
+        "cron": "30 18 * * *"
+      }
+    }
   },
   "scripts": {
     "dev": "vite build --watch",

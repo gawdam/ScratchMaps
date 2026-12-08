@@ -7,11 +7,14 @@ export class ScratchAudioEngine {
   private ctx: AudioContext | undefined;
   private gainNode: GainNode | undefined;
   private filterNode: BiquadFilterNode | undefined;
+  private output: GainNode | undefined;
+  private unsubscribe: (() => void) | undefined;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private failed = false;
 
   /** Creates the audio graph. Must run after a user gesture so the context may start. */
   init(): boolean {
+    if (isSoundMuted()) return false;
     if (this.ctx) return true;
     if (this.failed || typeof AudioContext === 'undefined') return false;
     try {
@@ -43,14 +46,21 @@ export class ScratchAudioEngine {
       filter.Q.value = 1.4;
       const gain = ctx.createGain();
       gain.gain.value = silentGain;
+      const output = ctx.createGain();
       noise.connect(filter);
       filter.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(output);
+      output.connect(ctx.destination);
       noise.start();
 
       this.ctx = ctx;
       this.filterNode = filter;
       this.gainNode = gain;
+      this.output = output;
+      this.unsubscribe = subscribeSound(() => {
+        output.gain.setValueAtTime(isSoundMuted() ? 0 : 1, ctx.currentTime);
+        if (isSoundMuted()) this.stopScratch();
+      });
       return true;
     } catch (error) {
       this.failed = true;
@@ -77,7 +87,8 @@ export class ScratchAudioEngine {
     gain.gain.linearRampToValueAtTime(0.12, now + 0.008);
     gain.gain.exponentialRampToValueAtTime(silentGain, now + 0.08);
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    if (!this.output) throw new Error('Scratch sound output is unavailable.');
+    gain.connect(this.output);
     osc.start(now);
     osc.stop(now + 0.1);
   }
@@ -88,6 +99,11 @@ export class ScratchAudioEngine {
    * @param brushSize brush diameter in canvas pixels
    */
   updateScratch(speed: number, isFreshFoil: boolean, brushSize = 36) {
+    if (isSoundMuted()) {
+      this.stopScratch();
+      if (speed >= minSpeed && isFreshFoil && typeof navigator.vibrate === 'function') navigator.vibrate(6);
+      return;
+    }
     if (!this.init() || !this.ctx || !this.gainNode || !this.filterNode) return;
     this.resume();
     const clampedSpeed = Math.min(Math.max(speed, 0), maxSpeed);
@@ -125,6 +141,11 @@ export class ScratchAudioEngine {
     this.ctx = undefined;
     this.gainNode = undefined;
     this.filterNode = undefined;
+    this.output = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {});
   }
 }
+import { isSoundMuted, subscribeSound } from './sound-settings';
+

@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import L from 'leaflet';
-import { createPopulationMapLayer, drawPopulationSnippet } from './population-heatmap';
 import { averageTemperaturePixels, createTemperatureMapLayer, drawTemperatureSnippet } from './temperature-heatmap';
 import { snippetHeight, snippetWidth } from './snippet-renderer';
 
-describe('population heatmap projection', () => {
+describe('temperature heatmap projection', () => {
   it('aligns the snippet with the corresponding Web Mercator image region', () => {
     const image = new Image();
     Object.defineProperties(image, { naturalWidth: { value: 4096 }, naturalHeight: { value: 4096 } });
@@ -13,7 +12,7 @@ describe('population heatmap projection', () => {
     canvas.height = 392;
     const drawImage = vi.fn();
     Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage, clearRect: vi.fn() }) });
-    drawPopulationSnippet(image, canvas, L.latLng(0, 0));
+    drawTemperatureSnippet(image, canvas, L.latLng(0, 0));
     const world = 256 * 2 ** 5;
     expect(drawImage).toHaveBeenCalledOnce();
     expect(drawImage).toHaveBeenCalledWith(
@@ -34,7 +33,7 @@ describe('population heatmap projection', () => {
     canvas.height = 392;
     const drawImage = vi.fn();
     Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage, clearRect: vi.fn() }) });
-    drawPopulationSnippet(image, canvas, L.latLng(0, 180));
+    drawTemperatureSnippet(image, canvas, L.latLng(0, 180));
     expect(drawImage).toHaveBeenCalledTimes(2);
     expect(drawImage.mock.calls[0]?.[5]).toBe(0);
     expect(drawImage.mock.calls[0]?.[7]).toBe(280);
@@ -47,36 +46,18 @@ describe('population heatmap projection', () => {
     const container = document.createElement('div');
     const map = L.map(container);
     const image = new Image();
-    image.src = '/population.png';
+    image.src = '/temperature.png';
     try {
-      const layer = createPopulationMapLayer(map, image);
+      const layer = createTemperatureMapLayer(map, image);
       expect(layer.getBounds().getWest()).toBe(-180);
       expect(layer.getBounds().getEast()).toBe(180);
       expect(layer.getBounds().getNorth()).toBeCloseTo(85.05112878);
       expect(layer.getBounds().getSouth()).toBeCloseTo(-85.05112878);
-      expect(layer.options.pane).toBe('map-population');
-      const temperature = createTemperatureMapLayer(map, image);
-      expect(temperature.getBounds().equals(layer.getBounds())).toBe(true);
+      expect(layer.options.pane).toBe('map-temperature');
       expect(map.getPane('map-temperature')?.style.zIndex).toBe('426');
-      expect(map.getPane('map-population')?.style.zIndex).toBe('425');
     } finally {
       map.remove();
     }
-  });
-
-  it('uses the same snippet projection for temperature and population', () => {
-    const image = new Image();
-    Object.defineProperties(image, { naturalWidth: { value: 4096 }, naturalHeight: { value: 4096 } });
-    const canvas = document.createElement('canvas');
-    canvas.width = 560;
-    canvas.height = 392;
-    const drawImage = vi.fn();
-    Object.defineProperty(canvas, 'getContext', { value: () => ({ drawImage, clearRect: vi.fn() }) });
-    drawTemperatureSnippet(image, canvas, L.latLng(25, 179));
-    const temperatureCalls = drawImage.mock.calls.slice();
-    drawImage.mockClear();
-    drawPopulationSnippet(image, canvas, L.latLng(25, 179));
-    expect(drawImage.mock.calls).toEqual(temperatureCalls);
   });
 
   it('averages temperature palette values and ignores transparent ocean pixels', () => {

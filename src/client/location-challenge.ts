@@ -1,7 +1,7 @@
 import L from 'leaflet';
-import { Check, Circle, Droplet, Eye, Fish, Flag, Info, MapPin, Mountain, Move, Maximize, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
+import { Check, Circle, Droplet, Eye, Fish, Flag, Info, Lightbulb, MapPin, Mountain, RefreshCw, Thermometer, Tree, Users, Waves, X } from '@matita/icons';
 import type { Feature, FeatureCollection, LineString } from 'geojson';
-import { createLocationPicker } from './challenge-location';
+import { createDailyRandom, createLocationPicker } from './challenge-location';
 import { filterCosts } from './map-filters';
 import { remainingCoverFraction, scoreGuess, scratchMultiplier } from './challenge-score';
 import { matitaSvg } from './icon-svg';
@@ -9,36 +9,38 @@ import { foilBase, foilStripe, mapInk, markerColor, type MapColors } from './map
 import { ScratchAudioEngine } from './scratch-sound';
 import { playLineDraw, playStamp } from './ui-sound';
 import { showScorePopup } from './score-popup';
+import { showShareScore } from './share-score';
 import { createLandSurveyor, createSnippetRenderer, getSnippetBounds, getSnippetCapitalPositions, snippetHeight, snippetWidth, type GuessSurveyResult, type LandmarkAssets, type SnippetClues } from './snippet-renderer';
 import type { PopulationBracket } from './population-count';
 import { worldCountries } from './world-countries';
+import { trpc } from './trpc';
+import type { DailyProgress } from '../shared/daily-game';
+import { exitExpandedMode } from '@devvit/web/client';
+import { dailyJourneyProgress, dailyJourneyReveal, finishDailyJourney, restoreDailyJourneyProgress } from './daily-journey';
 
 type ChallengeLayers = {
   coloredCountries: L.Layer;
   rivers: L.Layer;
   landmarkMarkers: L.Layer;
   capitalMarkers: L.Layer;
-  population: L.Layer;
+  names?: L.Layer;
   temperature: L.Layer;
 };
-type HintKind = 'colors' | 'population' | 'temperature';
+type HintKind = 'colors' | 'temperature';
 type OverlayHintKind = Exclude<HintKind, 'colors'>;
 type OverlayState = { canvas: HTMLCanvasElement; pending: boolean };
 type OverlayRenderer = {
   load: () => Promise<HTMLImageElement>;
   draw: (image: HTMLImageElement, canvas: HTMLCanvasElement, center: L.LatLng) => void;
 };
-const hintKinds: HintKind[] = ['population', 'temperature', 'colors'];
-const overlayKinds: OverlayHintKind[] = ['population', 'temperature'];
+export type DailyOptions = { seed: string; session: string; progress: DailyProgress | null; onError: (message: string) => void; onResults: () => void };
+const hintKinds: HintKind[] = ['temperature', 'colors'];
+const overlayKinds: OverlayHintKind[] = ['temperature'];
 const hintCosts: Record<HintKind, number> = filterCosts;
-const roundDurationMs = 60_000;
+const roundDurationMs = 120_000;
 const populationLabels: Record<PopulationBracket, string> = { HIGH: 'HI', MEDIUM: 'MED', LOW: 'LO', 'ALMOST NONE': '-' };
 const formatTemperature = (value: number | undefined): string => value === undefined ? 'N/A' : `${Math.round(value)}°C`;
 const overlayLoaders: Record<OverlayHintKind, () => Promise<OverlayRenderer>> = {
-  population: async () => {
-    const renderer = await import('./population-heatmap');
-    return { load: renderer.loadPopulationImage, draw: renderer.drawPopulationSnippet };
-  },
   temperature: async () => {
     const renderer = await import('./temperature-heatmap');
     return { load: renderer.loadTemperatureImage, draw: renderer.drawTemperatureSnippet };
@@ -72,10 +74,12 @@ export const addLocationChallenge = (
   countryColors: Map<Feature, number>,
   coastline: FeatureCollection<LineString>,
   assets: LandmarkAssets,
-  mapColors: MapColors
+  mapColors: MapColors,
+  { timed, daily }: { timed: boolean; daily?: DailyOptions } = { timed: true }
 ) => {
-  const pickLocation = createLocationPicker(worldCountries);
-  const renderSnippets = createSnippetRenderer(countryColors, coastline, assets, map.getMinZoom(), mapColors);
+  if (daily) restoreDailyJourneyProgress(Boolean(daily.progress?.guess));
+  const pickLocation = createLocationPicker(worldCountries, daily ? createDailyRandom(daily.seed) : Math.random);
+  const renderSnippets = createSnippetRenderer(countryColors, coastline, assets, daily ? 2 : map.getMinZoom(), mapColors);
   const surveyLocation = createLandSurveyor(map.getMinZoom());
   const enabled = L.layerGroup();
   const control = new L.Control({ position: 'bottomright' });
@@ -100,11 +104,10 @@ export const addLocationChallenge = (
   container.setAttribute('aria-label', 'Location challenge');
   container.innerHTML = `
     <div class="challenge-preview">
-      <button class="challenge-preview-button" type="button" aria-label="Open map snippet to scratch">
-        <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" /><canvas class="challenge-population-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><canvas class="challenge-temperature-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><img class="challenge-preview-colors" alt="" hidden /><img class="challenge-preview-foreground" alt="" /><span class="challenge-capitals" aria-hidden="true"></span><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, markerColor, 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
+      <button class="challenge-preview-button" type="button" aria-label="Open map snippet to scratch; use arrow keys to move it" title="Drag to move; tap to scratch">
+        <span class="challenge-preview-frame"><img class="challenge-preview-image" alt="" draggable="false" /><canvas class="challenge-temperature-overlay" width="560" height="392" aria-hidden="true" hidden></canvas><img class="challenge-preview-colors" alt="" draggable="false" hidden /><img class="challenge-preview-foreground" alt="" draggable="false" /><span class="challenge-capitals" aria-hidden="true"></span><span class="challenge-preview-target" aria-hidden="true">${matitaSvg(X, markerColor, 28)}</span><canvas class="challenge-scratch-cover" width="560" height="392" aria-hidden="true"></canvas><span class="challenge-brush-cursor" aria-hidden="true" hidden></span></span>
       </button>
-      <button class="challenge-preview-move" type="button" aria-label="Move snippet; use arrow keys" title="Drag to move snippet">${matitaSvg(Move, 'currentColor')}</button>
-      <button class="challenge-preview-resize" type="button" aria-label="Resize snippet; use arrow keys" title="Drag to resize snippet">${matitaSvg(Maximize, 'currentColor')}</button>
+      <button class="challenge-preview-resize" type="button" aria-label="Resize snippet with arrow keys or drag; tap to scratch" title="Drag to resize; tap to scratch"></button>
     </div>
     <dialog class="challenge-dialog" aria-label="Map snippet">
       <button class="challenge-close" type="button" aria-label="Close" title="Close">${matitaSvg(X, 'currentColor')}</button>
@@ -116,8 +119,8 @@ export const addLocationChallenge = (
       </div>
       <div class="challenge-scratch-layout">
         <div class="challenge-scratch-controls">
-      <div class="challenge-dialog-clues" role="group" aria-label="Land survey area" hidden>
-        <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(MapPin, 'currentColor')}</span>
+      <div class="challenge-dialog-clues" role="group" aria-label="Hints" hidden>
+        <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(Lightbulb, 'currentColor')}</span>
         <div class="challenge-survey-body">
         <div class="challenge-survey-rows">
         <div class="challenge-survey-values">
@@ -134,7 +137,7 @@ export const addLocationChallenge = (
         </div>
         </div>
         <details class="challenge-survey-info" name="challenge-information">
-          <summary aria-label="Land survey information">${matitaSvg(Info, 'currentColor')}</summary>
+          <summary aria-label="Hints information">${matitaSvg(Info, 'currentColor')}</summary>
           <div class="challenge-survey-explanation">
             <p>The snippet shown below has the following description:</p>
             <p><span class="challenge-survey-water-icon" aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span> Ocean cover: <span class="challenge-survey-ocean"></span></p>
@@ -173,9 +176,9 @@ export const addLocationChallenge = (
   };
   const previewButton = getElement('.challenge-preview-button', HTMLButtonElement);
   const preview = getElement('.challenge-preview', HTMLDivElement);
-  const moveHandle = getElement('.challenge-preview-move', HTMLButtonElement);
   const resizeHandle = getElement('.challenge-preview-resize', HTMLButtonElement);
   const previewFrame = getElement('.challenge-preview-frame', HTMLSpanElement);
+  previewFrame.addEventListener('dragstart', (event) => event.preventDefault());
   const progress = getElement('.challenge-progress', HTMLDivElement);
   const progressFill = getElement('.challenge-progress-fill', HTMLSpanElement);
   const multiplierLabel = getElement('.challenge-multiplier', HTMLSpanElement);
@@ -184,6 +187,8 @@ export const addLocationChallenge = (
   const foregroundImage = getElement('.challenge-preview-foreground', HTMLImageElement);
   const snippetCapitals = getElement('.challenge-capitals', HTMLSpanElement);
   const dialogClues = getElement('.challenge-dialog-clues', HTMLDivElement);
+  const scratchControls = getElement('.challenge-scratch-controls', HTMLDivElement);
+  preview.prepend(dialogClues);
   const oceanClueLabel = getElement('.challenge-ocean-clue', HTMLSpanElement);
   const countriesClueLabel = getElement('.challenge-countries-clue', HTMLSpanElement);
   const populationClueLabel = getElement('.challenge-population-clue', HTMLSpanElement);
@@ -208,7 +213,6 @@ export const addLocationChallenge = (
   ];
   const scratchCover = getElement('.challenge-scratch-cover', HTMLCanvasElement);
   const overlays: Record<OverlayHintKind, OverlayState> = {
-    population: { canvas: getElement('.challenge-population-overlay', HTMLCanvasElement), pending: false },
     temperature: { canvas: getElement('.challenge-temperature-overlay', HTMLCanvasElement), pending: false },
   };
   const hintStatus = getElement('.challenge-hint-status', HTMLOutputElement);
@@ -239,6 +243,7 @@ export const addLocationChallenge = (
   const logoElement = getElement('.challenge-brand', HTMLDivElement);
   const largeFrame = getElement('.challenge-large-frame', HTMLDivElement);
   const newButton = getElement('.challenge-new', HTMLButtonElement);
+  if (daily) newButton.hidden = true;
   const closeButton = getElement('.challenge-close', HTMLButtonElement);
   const dialogRevealButton = getElement('.challenge-reveal-dialog', HTMLButtonElement);
   const submitContainer = L.DomUtil.create('div', 'challenge-submit-control', map.getContainer());
@@ -260,15 +265,21 @@ export const addLocationChallenge = (
   timer.hidden = true;
   map.getContainer().append(timer);
   let activated = false;
+  let playReady = false;
+  let openFirstSnippet = daily?.progress?.dialogOpen ?? true;
   let startedAt: number | undefined;
   let timerInterval: ReturnType<typeof setInterval> | undefined;
+  let dailyElapsedMs = daily?.progress?.elapsedMs ?? 0;
+  let dailySaveTimer: ReturnType<typeof setInterval> | undefined;
+  let dailySaveQueue = Promise.resolve();
+  let dailyFailed = false;
   const stopTimer = () => {
     if (timerInterval !== undefined) clearInterval(timerInterval);
     timerInterval = undefined;
   };
   const elapsedSeconds = () => startedAt === undefined
-    ? 0
-    : Math.min(60, Math.max(0, Math.ceil((Date.now() - startedAt) / 1000)));
+    ? Math.ceil(dailyElapsedMs / 1000)
+    : Math.min(roundDurationMs / 1000, Math.max(0, Math.ceil((Date.now() - startedAt) / 1000)));
   L.DomEvent.disableClickPropagation(container);
   L.DomEvent.disableScrollPropagation(container);
   L.DomEvent.disableClickPropagation(submitContainer);
@@ -277,21 +288,28 @@ export const addLocationChallenge = (
   control.addTo(map);
   let previewX = 0;
   let previewY = 0;
+  const resizeHandleInset = 18;
   const positionPreview = (dx: number, dy: number) => {
     const bounds = map.getContainer().getBoundingClientRect();
     const rect = preview.getBoundingClientRect();
-    const left = Math.max(bounds.left - rect.left, Math.min(dx, bounds.right - rect.right));
-    const top = Math.max(bounds.top - rect.top, Math.min(dy, bounds.bottom - rect.bottom));
+    if (bounds.width <= 0 || bounds.height <= 0 || rect.width <= 0 || rect.height <= 0) return;
+    const left = Math.max(bounds.left + resizeHandleInset - rect.left, Math.min(dx, bounds.right - rect.right));
+    const top = Math.max(bounds.top + resizeHandleInset - rect.top, Math.min(dy, bounds.bottom - rect.bottom));
     previewX += left;
     previewY += top;
     preview.style.transform = `translate(${previewX}px, ${previewY}px)`;
   };
   const resizePreview = (change: number) => {
     const bounds = map.getContainer().getBoundingClientRect();
-    const maximum = Math.min(560, bounds.width, bounds.height * snippetWidth / snippetHeight);
+    const rect = preview.getBoundingClientRect();
+    const hintsHeight = dialogClues.parentElement === preview ? dialogClues.getBoundingClientRect().height : 0;
+    const maximum = Math.min(560, bounds.width - resizeHandleInset,
+      (bounds.height - resizeHandleInset - hintsHeight) * snippetWidth / snippetHeight,
+      rect.right - bounds.left - resizeHandleInset,
+      (rect.bottom - bounds.top - resizeHandleInset - hintsHeight) * snippetWidth / snippetHeight);
     const minimum = Math.min(120, maximum);
     if (maximum <= 0) return;
-    const width = Math.max(minimum, Math.min(maximum, preview.getBoundingClientRect().width + change));
+    const width = Math.max(minimum, Math.min(maximum, rect.width + change));
     preview.style.width = `${width}px`;
     positionPreview(0, 0);
   };
@@ -299,12 +317,16 @@ export const addLocationChallenge = (
     let activePointer: number | undefined;
     let lastX = 0;
     let lastY = 0;
+    let moved = false;
+    let suppressClick = false;
     handle.addEventListener('pointerdown', (event) => {
       if (event.button !== 0 || activePointer !== undefined) return;
       event.stopPropagation();
       activePointer = event.pointerId;
       lastX = event.clientX;
       lastY = event.clientY;
+      moved = false;
+      suppressClick = false;
       handle.setPointerCapture(event.pointerId);
     });
     handle.addEventListener('pointermove', (event) => {
@@ -312,31 +334,46 @@ export const addLocationChallenge = (
       event.stopPropagation();
       const dx = event.clientX - lastX;
       const dy = event.clientY - lastY;
-      if (resize) resizePreview(dx);
+      if (!moved && Math.hypot(dx, dy) < 4) return;
+      moved = true;
+      if (resize) {
+        const vertical = dy * snippetWidth / snippetHeight;
+        resizePreview(-1 * (Math.abs(dx) >= Math.abs(vertical) ? dx : vertical));
+      }
       else positionPreview(dx, dy);
       lastX = event.clientX;
       lastY = event.clientY;
     });
     const release = (event: PointerEvent) => {
-      if (event.pointerId === activePointer) activePointer = undefined;
+      if (event.pointerId !== activePointer) return;
+      suppressClick = event.type === 'pointerup' && moved;
+      activePointer = undefined;
     };
     handle.addEventListener('pointerup', release);
     handle.addEventListener('pointercancel', release);
     handle.addEventListener('lostpointercapture', release);
+    handle.addEventListener('click', (event) => {
+      if (suppressClick && event.detail !== 0) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      suppressClick = false;
+    });
     handle.addEventListener('keydown', (event) => {
       const delta = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -12
         : event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 12 : 0;
       if (!delta) return;
       event.preventDefault();
       event.stopPropagation();
-      if (resize) resizePreview(delta);
+      if (resize) resizePreview(-delta);
       else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') positionPreview(delta, 0);
       else positionPreview(0, delta);
     });
   };
-  installPreviewHandle(moveHandle, false);
+  installPreviewHandle(previewButton, false);
   installPreviewHandle(resizeHandle, true);
   const keepPreviewVisible = () => {
+    positionPreview(0, 0);
     resizePreview(0);
   };
   map.on('resize', keepPreviewVisible);
@@ -408,8 +445,12 @@ export const addLocationChallenge = (
     eraserControl.hidden = true;
     dialogRevealButton.hidden = true;
     updateProgress();
+    if (daily && playReady) saveDaily();
   };
-  dialogRevealButton.addEventListener('click', revealMap);
+  dialogRevealButton.addEventListener('click', () => {
+    revealMap();
+    if (daily && playReady) dailyJourneyReveal();
+  });
 
   let scratchStart: { x: number; y: number; pointerId: number } | undefined;
   let scratched = false;
@@ -417,6 +458,7 @@ export const addLocationChallenge = (
   eraserControl.addEventListener('change', (event) => {
     if (event.target instanceof HTMLInputElement && event.target.name === 'eraser-size') {
       eraserSize = Number(event.target.value);
+      if (daily && playReady) saveDaily();
     }
   });
   const updateBrushCursor = (event: PointerEvent) => {
@@ -452,6 +494,7 @@ export const addLocationChallenge = (
     if (!scratchStart || scratchStart.pointerId !== event.pointerId) return;
     const point = scratchPoint(event);
     if (!scratched && Math.hypot(point.x - scratchStart.x, point.y - scratchStart.y) < 4) return;
+    if (!scratched) scratchCover.dispatchEvent(new Event('challenge:scratch-started', { bubbles: true }));
     scratched = true;
     scratchSound.updateScratch(
       Math.hypot(point.x - scratchStart.x, point.y - scratchStart.y) / Math.max(event.timeStamp - lastScratchTime, 1),
@@ -477,21 +520,28 @@ export const addLocationChallenge = (
       if (scratched) updateProgress();
       scratchStart = undefined;
       scratchSound.stopScratch();
+      if (scratched) scratchCover.dispatchEvent(new Event('challenge:scratch-complete', { bubbles: true }));
+      if (scratched && daily && playReady) dailyJourneyProgress(0.25, 'daily_scratch');
+      if (scratched && daily) saveDaily();
     }
   });
   scratchCover.addEventListener('pointercancel', (event) => {
     if (scratchStart?.pointerId !== event.pointerId) return;
     if (scratched) updateProgress();
+    if (scratched && daily) saveDaily();
     scratchStart = undefined;
     scratched = false;
     brushCursor.hidden = true;
     scratchSound.stopScratch();
+    scratchCover.dispatchEvent(new Event('challenge:scratch-cancelled', { bubbles: true }));
   });
   scratchCover.addEventListener('lostpointercapture', (event) => {
     if (scratchStart?.pointerId !== event.pointerId) return;
     if (scratched) updateProgress();
     scratchStart = undefined;
     scratchSound.stopScratch();
+    scratchCover.dispatchEvent(new Event('challenge:scratch-cancelled', { bubbles: true }));
+    if (scratched && daily) saveDaily();
   });
   scratchCover.addEventListener('click', (event) => {
     if (scratched) {
@@ -533,14 +583,14 @@ export const addLocationChallenge = (
   };
   const hintNames: Record<HintKind, string> = {
     colors: 'Country colors',
-    population: 'Population density',
     temperature: 'Temperature',
   };
   const layerFor = (kind: HintKind): L.Layer => kind === 'colors' ? layers.coloredCountries : layers[kind];
   const chargeFilter = (kind: HintKind) => {
     activeHints.add(kind);
-    hintStatus.textContent = `${hintNames[kind]} filter used: -${hintCosts[kind]} base points.`;
+    hintStatus.textContent = `${hintNames[kind]} filter used: -${hintCosts[kind]}p.`;
     updatePreview();
+    if (daily && playReady) saveDaily();
   };
   const purchaseOverlay = async (kind: OverlayHintKind) => {
     const overlay = overlays[kind];
@@ -576,11 +626,41 @@ export const addLocationChallenge = (
     updatePreview();
   };
 
-  const startRound = async () => {
+  const showPreview = () => {
+    preview.prepend(dialogClues);
+    previewButton.prepend(previewFrame);
+    keepPreviewVisible();
+  };
+  const openSnippet = () => {
+    scratchControls.prepend(dialogClues);
+    largeFrame.append(previewFrame);
+    dialog.append(timer);
+    dialog.showModal();
+    if (daily && playReady) saveDaily();
+  };
+
+  const beginRound = () => {
+    if (timed) {
+      const seconds = Math.ceil((roundDurationMs - dailyElapsedMs) / 1000);
+      timer.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+      timer.hidden = false;
+      if (!daily || !document.hidden) {
+        startedAt = Date.now() - dailyElapsedMs;
+        timerInterval = setInterval(updateTimer, 250);
+        if (daily) dailySaveTimer = setInterval(saveDaily, 1000);
+      }
+    }
+    if (openFirstSnippet) {
+      openSnippet();
+      openFirstSnippet = false;
+    }
+  };
+
+  const startRound = async (deferStart = false) => {
     const round = ++generation;
     if (dialog.open) {
       dialog.close();
-      previewButton.prepend(previewFrame);
+      showPreview();
       map.getContainer().append(timer);
     }
     stopTimer();
@@ -627,9 +707,10 @@ export const addLocationChallenge = (
     dialogClues.hidden = true;
     for (const details of container.querySelectorAll('details')) details.open = false;
     submitButton.hidden = true;
-    result.hidden = false;
-    result.textContent = 'Generating map snippet...';
+    result.hidden = true;
+    result.textContent = '';
     previewButton.disabled = true;
+    resizeHandle.disabled = true;
     newButton.disabled = true;
     try {
       for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -671,10 +752,9 @@ export const addLocationChallenge = (
         result.hidden = true;
         syncFilters();
         keepPreviewVisible();
-        startedAt = Date.now();
-        timer.textContent = '1:00';
-        timer.hidden = false;
-        timerInterval = setInterval(updateTimer, 250);
+        if (daily?.progress) await restoreDailyProgress(daily.progress);
+        if (destroyed || round !== generation) return;
+        if (!deferStart) beginRound();
         void (async () => {
           try {
             const population = await import('./population-count');
@@ -721,16 +801,18 @@ export const addLocationChallenge = (
       target = undefined;
       result.hidden = false;
       result.textContent = 'Could not create a snippet. Try again.';
+      if (daily) reportDailyError(error);
       console.error('Unable to create location challenge:', error);
     } finally {
       if (!destroyed && round === generation) {
         previewButton.disabled = false;
+        resizeHandle.disabled = false;
         newButton.disabled = false;
       }
     }
   };
 
-  const placeGuess = (location: L.LatLng) => {
+  const placeGuess = (location: L.LatLng, committed = false) => {
     if (!map.hasLayer(enabled) || !target || submitted || updateTimer()) return;
     const currentGuess = L.latLng(location.lat, ((location.lng + 180) % 360 + 360) % 360 - 180);
     guess = currentGuess;
@@ -746,9 +828,9 @@ export const addLocationChallenge = (
       const element = document.createElement('div');
       element.className = 'challenge-dialog-clues challenge-guess-survey';
       element.setAttribute('role', 'group');
-      element.setAttribute('aria-label', 'Guess land survey');
+      element.setAttribute('aria-label', 'Guess hints');
       element.innerHTML = `
-        <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(MapPin, 'currentColor')}</span>
+        <span class="challenge-survey-badge" aria-hidden="true">${matitaSvg(Lightbulb, 'currentColor')}</span>
         <div class="challenge-survey-rows">
         <div class="challenge-survey-values">
         <span class="challenge-clue challenge-ocean-clue" aria-label="Ocean"><span aria-hidden="true">${matitaSvg(Waves, 'currentColor')}</span><span></span></span>
@@ -814,9 +896,94 @@ export const addLocationChallenge = (
       .addTo(answerLayers);
     submitButton.hidden = false;
     if (guessSurvey) result.hidden = true;
+    document.dispatchEvent(new Event('challenge:marker-placed'));
+    if (committed && daily && playReady) dailyJourneyProgress(0.5, 'daily_guess');
+    if (daily && playReady) saveDaily();
+  };
+  const captureDailyProgress = (): DailyProgress => {
+    if (startedAt !== undefined) dailyElapsedMs = Math.min(roundDurationMs, Math.max(0, Date.now() - startedAt));
+    const savedLayers: [DailyProgress['visibleLayers'][number], L.Layer][] = [
+      ['colors', layers.coloredCountries],
+      ['temperature', layers.temperature], ['rivers', layers.rivers],
+      ['landmarks', layers.landmarkMarkers], ['capitals', layers.capitalMarkers],
+    ];
+    if (layers.names) savedLayers.push(['names', layers.names]);
+    return {
+      elapsedMs: dailyElapsedMs,
+      cover: scratchCover.hidden ? null : scratchCover.toDataURL('image/png'),
+      revealed: scratchCover.hidden === true,
+      guess: guess ? [guess.lat, guess.lng] : null,
+      filters: [...activeHints],
+      visibleLayers: savedLayers.filter(([, layer]) => map.hasLayer(layer)).map(([name]) => name),
+      mapCenter: [map.getCenter().lat, map.getCenter().lng],
+      mapZoom: map.getZoom(),
+      dialogOpen: dialog.open,
+      eraserSize,
+    };
+  };
+  const reportDailyError = (error: unknown) => {
+    if (dailyFailed || !daily) return;
+    dailyFailed = true;
+    stopTimer();
+    if (dailySaveTimer !== undefined) clearInterval(dailySaveTimer);
+    scratchSound.stopScratch();
+    daily.onError('Unable to save this daily game, or it was opened in another window. Return to the post to resume.');
+    console.error('Unable to save daily game:', error);
+  };
+  const saveDaily = () => {
+    if (!daily || dailyFailed || submitted || !target) return;
+    let progress: DailyProgress;
+    try {
+      progress = captureDailyProgress();
+    } catch (error) {
+      reportDailyError(error);
+      return;
+    }
+    dailySaveQueue = dailySaveQueue.then(async () => {
+      if (dailyFailed) return;
+      await trpc.daily.save.mutate({ session: daily.session, progress });
+    }).catch(reportDailyError);
+  };
+  const restoreDailyProgress = async (progress: DailyProgress) => {
+    if (progress.revealed) revealMap();
+    else if (progress.cover) {
+      const image = new Image();
+      image.src = progress.cover;
+      await image.decode();
+      scratchContext.clearRect(0, 0, scratchCover.width, scratchCover.height);
+      scratchContext.drawImage(image, 0, 0);
+      updateProgress();
+    }
+    for (const kind of progress.filters) {
+      activeHints.add(kind);
+      if (kind !== 'colors' && target) {
+        const renderer = await overlayLoaders[kind]();
+        const image = await renderer.load();
+        renderer.draw(image, overlays[kind].canvas, target);
+      }
+    }
+    const savedLayers = {
+      colors: layers.coloredCountries, temperature: layers.temperature,
+      rivers: layers.rivers, landmarks: layers.landmarkMarkers, capitals: layers.capitalMarkers,
+    };
+    for (const [name, layer] of Object.entries(savedLayers)) {
+      if (progress.visibleLayers.some((visible) => visible === name)) map.addLayer(layer);
+      else map.removeLayer(layer);
+    }
+    if (layers.names) {
+      if (progress.visibleLayers.includes('names')) map.addLayer(layers.names);
+      else map.removeLayer(layers.names);
+    }
+    eraserSize = progress.eraserSize;
+    const eraser = eraserControl.querySelector<HTMLInputElement>(`[name="eraser-size"][value="${eraserSize}"]`);
+    if (!eraser) throw new Error('Saved eraser size is unavailable.');
+    eraser.checked = true;
+    map.setView(progress.mapCenter, progress.mapZoom, { animate: false });
+    if (progress.guess) placeGuess(L.latLng(progress.guess));
+    updatePreview();
   };
   const onMapClick = (event: L.LeafletMouseEvent) => {
-    placeGuess(event.latlng);
+    placeGuess(event.latlng, true);
     playStamp();
   };
   const onOverlayChange = () => {
@@ -825,69 +992,100 @@ export const addLocationChallenge = (
   map.on('click', onMapClick);
   map.on('overlayadd overlayremove', onOverlayChange);
 
-  const submitGuess = () => {
+  const submitGuess = async (timedOut = false) => {
     if (!target || !guess || submitted) return;
-    const timeTaken = elapsedSeconds();
+    const timeTaken = timed ? elapsedSeconds() : undefined;
     stopTimer();
+    if (dailySaveTimer !== undefined) clearInterval(dailySaveTimer);
     submitted = true;
-    if (dialog.open) dialog.close();
+    if (dialog.open) {
+      dialog.close();
+      showPreview();
+    }
     if (overlayKinds.some((kind) => overlays[kind].pending)) {
       hintStatus.textContent = 'Loading filters were not used before submitting; no points were charged for them.';
     }
     submitButton.hidden = true;
+    result.hidden = true;
+    result.textContent = '';
     const distance = target.distanceTo(guess) / 1000;
     updateProgress();
     const cost = [...activeHints].reduce((total, hint) => total + hintCosts[hint], 0);
     const score = scoreGuess(distance, remaining, cost);
+    if (daily) {
+      try {
+        await dailySaveQueue;
+        if (dailyFailed) return;
+        await trpc.daily.finish.mutate({
+          session: daily.session,
+          guess: [guess.lat, guess.lng],
+          result: { distanceKm: distance, timeTaken: timeTaken ?? 0, base: score.base, hintCost: cost, multiplier: score.multiplier, final: score.final },
+        });
+      } catch (error) {
+        reportDailyError(error);
+        return;
+      }
+      finishDailyJourney(timedOut);
+      if (destroyed) return;
+    }
+    const from = target;
+    const to = guess;
+    revealMap();
+    map.fitBounds(L.latLngBounds([from, to]).pad(0.25), { maxZoom: 7, animate: false });
     const answerIcon = L.divIcon({
       className: 'challenge-answer-marker',
       html: matitaSvg(MapPin, markerColor, 32),
       iconSize: [32, 32],
       iconAnchor: [16, 30],
     });
-    L.marker(target, { icon: answerIcon, pane: 'challenge-guess', zIndexOffset: 100001 })
+    L.marker(from, { icon: answerIcon, pane: 'challenge-guess', zIndexOffset: 100001 })
       .bindTooltip('Actual location', { permanent: true, direction: 'top' }).addTo(answerLayers);
-    result.hidden = false;
-    result.textContent = `${Math.round(distance).toLocaleString()} km away · Final score: ${score.final.toLocaleString()}. Open the map for a new round.`;
-    map.fitBounds(L.latLngBounds([guess, target]).pad(0.25), { maxZoom: 7 });
-
-    const from = guess;
-    const to = target;
-    const line = L.polyline([from, from], {
-      color: markerColor,
-      weight: 4,
-      opacity: 0.95,
-      dashArray: '1 9',
-      lineCap: 'round',
-      className: 'challenge-route-line',
-      pane: 'challenge-guess',
-      interactive: false,
-    }).addTo(answerLayers);
+    playStamp();
+    const dropMs = 450;
     const drawMs = 1200;
     const startAt = performance.now();
     let frame = 0;
     let finished = false;
+    let line: L.Polyline | undefined;
     let disposePopup: (() => void) | undefined;
     const showPopup = () => {
       if (destroyed || finished) return;
       finished = true;
-      disposePopup = showScorePopup(map.getContainer(), {
+      const scorecard = {
         distanceKm: distance,
-        timeTaken,
+        ...(timeTaken === undefined ? {} : { timeTaken }),
         base: score.base,
         hintCost: cost,
         multiplier: score.multiplier,
         final: score.final,
-      });
+      };
+      disposePopup = showScorePopup(map.getContainer(), scorecard, daily ? undefined : () => {
+        openFirstSnippet = true;
+        void startRound();
+      }, daily ? (event) => exitExpandedMode(event) : undefined, daily?.onResults,
+      daily ? () => trpc.daily.leaderboard.query() : undefined,
+      timed ? () => showShareScore(map.getContainer(), scorecard, Boolean(daily)) : undefined);
     };
     const step = (now: number) => {
-      const t = Math.min(1, (now - startAt) / drawMs);
-      const eased = 1 - (1 - t) ** 2;
-      line.setLatLngs([from, L.latLng(from.lat + (to.lat - from.lat) * eased, from.lng + (to.lng - from.lng) * eased)]);
-      if (t < 1) frame = requestAnimationFrame(step);
-      else showPopup();
+      const elapsed = now - startAt;
+      if (elapsed >= dropMs) {
+        if (!line) {
+          line = L.polyline([from, from], {
+            color: markerColor, weight: 4, opacity: 0.95, dashArray: '1 9', lineCap: 'round',
+            className: 'challenge-route-line', pane: 'challenge-guess', interactive: false,
+          }).addTo(answerLayers);
+          playLineDraw(drawMs / 1000);
+        }
+        const t = Math.min(1, (elapsed - dropMs) / drawMs);
+        const eased = 1 - (1 - t) ** 2;
+        line.setLatLngs([from, L.latLng(from.lat + (to.lat - from.lat) * eased, from.lng + (to.lng - from.lng) * eased)]);
+        if (t >= 1) {
+          showPopup();
+          return;
+        }
+      }
+      frame = requestAnimationFrame(step);
     };
-    playLineDraw(drawMs / 1000);
     frame = requestAnimationFrame(step);
     cancelReveal = () => {
       cancelAnimationFrame(frame);
@@ -905,7 +1103,7 @@ export const addLocationChallenge = (
     stopTimer();
     if (!guess) placeGuessAtTimeout();
     document.dispatchEvent(new Event('challenge:timeout'));
-    submitGuess();
+    void submitGuess(true);
     return true;
   };
   const placeGuessAtTimeout = () => {
@@ -915,21 +1113,44 @@ export const addLocationChallenge = (
     placeGuess(map.getCenter());
     startedAt = start;
   };
+  const pauseDaily = () => {
+    if (!daily || startedAt === undefined || submitted || dailyFailed) return;
+    saveDaily();
+    startedAt = undefined;
+    stopTimer();
+    if (dailySaveTimer !== undefined) clearInterval(dailySaveTimer);
+    dailySaveTimer = undefined;
+  };
+  const onVisibilityChange = () => {
+    if (!daily) return;
+    if (document.hidden) pauseDaily();
+    else if (playReady && target && !submitted && !dailyFailed && startedAt === undefined) {
+      startedAt = Date.now() - dailyElapsedMs;
+      timerInterval = setInterval(updateTimer, 250);
+      dailySaveTimer = setInterval(saveDaily, 1000);
+    }
+  };
+  const onDailyMapChange = () => {
+    if (daily && playReady) saveDaily();
+  };
+  if (daily) {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', pauseDaily);
+    map.on('moveend zoomend overlayadd overlayremove', onDailyMapChange);
+  }
   submitButton.addEventListener('click', () => {
-    if (!updateTimer()) submitGuess();
+    if (!updateTimer()) void submitGuess();
   });
-  previewButton.addEventListener('click', () => {
-    largeFrame.append(previewFrame);
-    dialog.append(timer);
-    dialog.showModal();
-  });
+  previewButton.addEventListener('click', openSnippet);
+  resizeHandle.addEventListener('click', openSnippet);
   closeButton.addEventListener('click', () => dialog.close());
   dialog.addEventListener('close', () => {
     scratchSound.stopScratch();
     if (destroyed || dialog.open) return;
     map.getContainer().append(timer);
     brushCursor.hidden = true;
-    previewButton.prepend(previewFrame);
+    if (!submitted) showPreview();
+    if (daily && playReady) saveDaily();
   });
   dialog.addEventListener('click', (event) => {
     if (event.target === dialog) dialog.close();
@@ -937,7 +1158,7 @@ export const addLocationChallenge = (
   newButton.addEventListener('click', () => { void startRound(); });
   enabled.on('add', () => {
     container.hidden = false;
-    if (activated && !target) void startRound();
+    if (activated && !target) void startRound(!playReady);
   });
   enabled.on('remove', () => {
     stopTimer();
@@ -960,13 +1181,26 @@ export const addLocationChallenge = (
   return {
     layer: enabled,
     logoElement,
-    activate: () => {
+    prepare: async () => {
       if (activated || destroyed) return;
       activated = true;
-      if (map.hasLayer(enabled)) void startRound();
+      if (map.hasLayer(enabled)) await startRound(true);
+    },
+    activate: () => {
+      if (playReady || destroyed) return false;
+      playReady = true;
+      if (!target) return false;
+      beginRound();
+      return true;
     },
     isFilterPurchased: (kind: HintKind) => activeHints.has(kind),
     remove: () => {
+      if (daily) {
+        pauseDaily();
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('pagehide', pauseDaily);
+        map.off('moveend zoomend overlayadd overlayremove', onDailyMapChange);
+      }
       destroyed = true;
       stopTimer();
       guessGeneration += 1;

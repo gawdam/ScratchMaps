@@ -21,11 +21,13 @@ export default defineConfig({
         },
       },
       {
+        resolve: { conditions: ['browser'] },
         test: {
           name: 'client',
           include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
           exclude: ['src/server/**/*'],
           environment: 'jsdom',
+          server: { deps: { inline: ['@devvit/analytics'] } },
         },
       },
     ],

@@ -1,12 +1,12 @@
-import { Circle, Filter, Mountain, Palette, Text, Thermometer, Tree, Users, Waves } from '@matita/icons';
+import { Circle, Filter, Mountain, Palette, Text, Thermometer, Tree, Waves } from '@matita/icons';
 import L from 'leaflet';
 import { matitaSvg } from './icon-svg';
 
-export const filterCosts = { population: 100, temperature: 200, colors: 500 } as const;
+export const filterCosts = { temperature: 500, colors: 500 } as const;
 
 export const createMapFilters = (
   map: L.Map,
-  layers: { colors: L.Layer; rivers: L.Layer; landmarks: L.Layer; capitals: L.Layer; names: L.Layer; population: L.Layer; temperature: L.Layer },
+  layers: { colors: L.Layer; rivers: L.Layer; landmarks: L.Layer; capitals: L.Layer; names: L.Layer; temperature: L.Layer },
   isPurchased: (kind: keyof typeof filterCosts) => boolean = () => true
 ): L.Control => {
   const control = new L.Control({ position: 'topright' });
@@ -41,7 +41,7 @@ export const createMapFilters = (
       cancel.textContent = 'Cancel';
       const confirm = L.DomUtil.create('button', 'map-filter-confirm-buy', actions);
       confirm.type = 'button';
-      confirm.textContent = `-$${cost}`;
+      confirm.textContent = `-${cost}p`;
       L.DomEvent.disableClickPropagation(backdrop);
       const close = () => backdrop.remove();
       cancel.addEventListener('click', close);
@@ -56,11 +56,10 @@ export const createMapFilters = (
       { label: 'Landmarks', color: '#5b8a2f', icon: `${matitaSvg(Mountain, 'currentColor', 18)}${matitaSvg(Tree, 'currentColor', 18)}`, layer: layers.landmarks },
       { label: 'Capitals', color: '#c93b2b', icon: matitaSvg(Circle, 'currentColor'), layer: layers.capitals },
       { label: 'Names', color: '#7a5a2a', icon: matitaSvg(Text, 'currentColor'), layer: layers.names },
-      { label: 'Population density', color: '#c9524f', icon: matitaSvg(Users, 'currentColor'),       layer: layers.population, cost: filterCosts.population, kind: 'population', noun: 'population density' },
-            { label: 'Temperature', color: '#e0622b', icon: matitaSvg(Thermometer, 'currentColor'), layer: layers.temperature, cost: filterCosts.temperature, kind: 'temperature', noun: 'temperature' },
-            { label: 'Country colors', color: '#d9822b', icon: matitaSvg(Palette, 'currentColor'), layer: layers.colors, cost: filterCosts.colors, kind: 'colors', noun: 'country colors' },
+      { label: 'Temperature', color: '#e0622b', icon: matitaSvg(Thermometer, 'currentColor'), layer: layers.temperature, cost: filterCosts.temperature, kind: 'temperature', noun: 'temperature' },
+      { label: 'Country colors', color: '#d9822b', icon: matitaSvg(Palette, 'currentColor'), layer: layers.colors, cost: filterCosts.colors, kind: 'colors', noun: 'country colors' },
     ];
-          const layerButtons = layerOptions.map(({ label, color, icon, layer, cost, kind, noun }) => {
+    const layerButtons = layerOptions.map(({ label, color, icon, layer, cost, kind, noun }) => {
       const button = L.DomUtil.create('button', 'map-filter-button', panel);
       button.type = 'button';
       const description = cost ? `${label} (costs ${cost} points, once per round)` : label;

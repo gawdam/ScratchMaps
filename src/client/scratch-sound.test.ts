@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ScratchAudioEngine } from './scratch-sound';
+import { setSoundMuted } from './sound-settings';
 
 type Param = {
   value: number;
@@ -48,6 +49,7 @@ const targets = (param: Param) => param.setTargetAtTime.mock.calls.map((call) =>
 
 describe('ScratchAudioEngine', () => {
   beforeEach(() => {
+    setSoundMuted(false);
     vi.useFakeTimers();
     created.filters.length = 0;
     created.gains.length = 0;
@@ -56,6 +58,7 @@ describe('ScratchAudioEngine', () => {
   });
 
   afterEach(() => {
+    setSoundMuted(false);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -105,5 +108,35 @@ describe('ScratchAudioEngine', () => {
   it('plays a tap on pointer down', () => {
     new ScratchAudioEngine().tap();
     expect(created.oscillators).toBe(1);
+  });
+
+  it('immediately mutes active scratch and tap audio and resumes on unmute', () => {
+    const engine = new ScratchAudioEngine();
+    engine.updateScratch(2, true);
+    engine.tap();
+    const scrapeGain = created.gains[0]?.gain;
+    const output = created.gains[1]?.gain;
+    if (!scrapeGain || !output) throw new Error('Missing scratch audio gains.');
+    setSoundMuted(true);
+    expect(output?.setValueAtTime).toHaveBeenLastCalledWith(0, 0);
+    expect(scrapeGain?.setTargetAtTime).toHaveBeenLastCalledWith(0.0001, 0, 0.03);
+    const oscillatorCount = created.oscillators;
+    engine.tap();
+    engine.updateScratch(2, true);
+    expect(created.oscillators).toBe(oscillatorCount);
+    setSoundMuted(false);
+    expect(output?.setValueAtTime).toHaveBeenLastCalledWith(1, 0);
+    engine.updateScratch(2, true);
+    expect(targets(scrapeGain).at(-1)).toBeGreaterThan(0.001);
+    engine.dispose();
+  });
+
+  it('does not create an audio context while muted', () => {
+    setSoundMuted(true);
+    const engine = new ScratchAudioEngine();
+    engine.tap();
+    engine.updateScratch(2, true);
+    expect(created.gains).toHaveLength(0);
+    engine.dispose();
   });
 });

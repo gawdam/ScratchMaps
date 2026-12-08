@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { FeatureCollection } from 'geojson';
-import { createLocationPicker } from './challenge-location';
+import { createDailyRandom, createLocationPicker } from './challenge-location';
 
 const countries: FeatureCollection = {
   type: 'FeatureCollection',
@@ -18,6 +18,14 @@ const countries: FeatureCollection = {
 };
 
 describe('challenge location picker', () => {
+  it('uses the same candidate sequence for the same daily post', () => {
+    const first = createLocationPicker(countries, createDailyRandom('post-a'));
+    const same = createLocationPicker(countries, createDailyRandom('post-a'));
+    const other = createLocationPicker(countries, createDailyRandom('post-b'));
+    const points = [first(), first(), first()];
+    expect([same(), same(), same()]).toEqual(points);
+    expect(other()).not.toEqual(points[0]);
+  });
   it('rejects holes and chooses a point on land', () => {
     const values = [0.1, 0.5, 0.5, 0.1, 0.2, 0.3];
     let index = 0;

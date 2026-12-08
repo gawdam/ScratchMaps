@@ -7,6 +7,8 @@ import { menu } from './routes/menu';
 import { triggers } from './routes/triggers';
 import { appRouter } from './trpc';
 import { createContext } from './context';
+import { telemetryRoutes } from './routes/telemetry';
+import { schedulerRoutes } from './routes/scheduler';
 
 const app = new Hono();
 
@@ -23,8 +25,10 @@ api.use(
 const internal = new Hono();
 internal.route('/menu', menu);
 internal.route('/triggers', triggers);
+internal.route('/scheduler', schedulerRoutes);
 
 app.route('/api', api);
+app.route('/api/telemetry', telemetryRoutes);
 app.route('/internal', internal);
 
 serve({

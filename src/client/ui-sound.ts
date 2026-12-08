@@ -1,17 +1,30 @@
+import { isSoundMuted, subscribeSound } from './sound-settings';
+
 let ctx: AudioContext | undefined;
+let output: GainNode | undefined;
 let installed = false;
 
 const getContext = () => {
+  if (isSoundMuted()) return undefined;
   if (!ctx && typeof AudioContext !== 'undefined') {
     try {
-      ctx = new AudioContext();
-    } catch {
+      const audio = new AudioContext();
+      const gain = audio.createGain();
+      gain.connect(audio.destination);
+      ctx = audio;
+      output = gain;
+    } catch (error) {
+      console.error('Unable to start UI audio:', error);
       return undefined;
     }
   }
   if (ctx?.state === 'suspended') void ctx.resume().catch(() => {});
   return ctx;
 };
+
+subscribeSound(() => {
+  if (ctx && output) output.gain.setValueAtTime(isSoundMuted() ? 0 : 1, ctx.currentTime);
+});
 
 const tone = (audio: AudioContext, type: OscillatorType, from: number, to: number, start: number, length: number, peak: number) => {
   const osc = audio.createOscillator();
@@ -23,7 +36,8 @@ const tone = (audio: AudioContext, type: OscillatorType, from: number, to: numbe
   gain.gain.linearRampToValueAtTime(peak, start + 0.004);
   gain.gain.exponentialRampToValueAtTime(0.0001, start + length);
   osc.connect(gain);
-  gain.connect(audio.destination);
+  if (!output) throw new Error('Sound output is unavailable.');
+  gain.connect(output);
   osc.start(start);
   osc.stop(start + length + 0.02);
 };
@@ -51,7 +65,8 @@ const metalSnap = (audio: AudioContext, start: number, freq: number, peak: numbe
   gain.gain.value = peak;
   noise.connect(filter);
   filter.connect(gain);
-  gain.connect(audio.destination);
+  if (!output) throw new Error('Sound output is unavailable.');
+  gain.connect(output);
   noise.start(start);
 };
 
@@ -94,7 +109,7 @@ export const installButtonClickSounds = () => {
     (event) => {
       if (!(event.target instanceof Element)) return;
       const button = event.target.closest('button, [role="button"], .leaflet-bar a');
-      if (button && !button.hasAttribute('disabled')) playClick();
+      if (button && !button.hasAttribute('disabled') && !button.hasAttribute('data-sound-toggle')) playClick();
     },
     true
   );
